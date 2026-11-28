@@ -618,8 +618,7 @@ export default function ZiliumDashboard() {
       const d = await r.json();
       setX402ProbeResult({ status: r.status, ...d });
       notify(
-        `HTTP ${r.status} Challenge | Scheme: ${d.accepts?.[0]?.scheme} | TEE Worker: ${
-          d.accepts?.[0]?.teeWorkerAttestation?.worker_id || "verified"
+        `HTTP ${r.status} Challenge | Scheme: ${d.accepts?.[0]?.scheme} | TEE Worker: ${d.accepts?.[0]?.teeWorkerAttestation?.worker_id || "verified"
         }`,
         "info"
       );
@@ -701,22 +700,20 @@ export default function ZiliumDashboard() {
         <aside
           role="status"
           aria-live="polite"
-          className={`fixed top-5 right-5 z-50 px-4 py-3.5 flex items-start gap-3 text-xs border backdrop-blur-md max-w-md shadow-2xl ${
-            toastMessage.type === "error"
+          className={`fixed top-5 right-5 z-50 px-4 py-3.5 flex items-start gap-3 text-xs border backdrop-blur-md max-w-md shadow-2xl ${toastMessage.type === "error"
               ? "bg-[#140709]/95 border-[#EF4444] text-red-100"
               : toastMessage.type === "info"
                 ? "bg-[#0B0F17]/95 border-white/20 text-slate-100"
                 : "bg-[#061510]/95 border-[#10B981] text-emerald-100"
-          }`}
+            }`}
         >
           <span
-            className={`w-2 h-2 mt-1 flex-shrink-0 ${
-              toastMessage.type === "error"
+            className={`w-2 h-2 mt-1 flex-shrink-0 ${toastMessage.type === "error"
                 ? "bg-[#EF4444]"
                 : toastMessage.type === "info"
                   ? "bg-[#3B82F6]"
                   : "bg-[#10B981]"
-            }`}
+              }`}
           />
           <div className="flex flex-col gap-1 flex-1 min-w-0">
             <span className="font-medium leading-relaxed">{toastMessage.text}</span>
@@ -765,11 +762,10 @@ export default function ZiliumDashboard() {
                   setActiveNote(null);
                   notify("Connected to Live NEAR Testnet RPC", "info");
                 }}
-                className={`px-3 py-1.5 font-medium transition ${
-                  mode === "LIVE_TESTNET"
+                className={`px-3 py-1.5 font-medium transition ${mode === "LIVE_TESTNET"
                     ? "bg-white text-black font-semibold"
                     : "text-white/50 hover:text-white"
-                }`}
+                  }`}
               >
                 NEAR Testnet
               </button>
@@ -779,11 +775,10 @@ export default function ZiliumDashboard() {
                   setActiveNote(null);
                   notify("Switched to Offline Deterministic Sandbox", "info");
                 }}
-                className={`px-3 py-1.5 font-medium transition ${
-                  mode === "SIMULATION"
+                className={`px-3 py-1.5 font-medium transition ${mode === "SIMULATION"
                     ? "bg-white text-black font-semibold"
                     : "text-white/50 hover:text-white"
-                }`}
+                  }`}
               >
                 Sandbox
               </button>
@@ -932,11 +927,10 @@ export default function ZiliumDashboard() {
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id as ActiveTab)}
-                className={`px-5 py-4 text-xs font-semibold tracking-wide whitespace-nowrap border-b-2 transition flex items-center gap-2.5 ${
-                  active
+                className={`px-5 py-4 text-xs font-semibold tracking-wide whitespace-nowrap border-b-2 transition flex items-center gap-2.5 ${active
                     ? "border-[#10B981] text-white bg-white/[0.02]"
                     : "border-transparent text-white/45 hover:text-white/80"
-                }`}
+                  }`}
               >
                 <span className="font-mono text-[10px] text-white/35">{tab.num}</span>
                 <span>{tab.label}</span>
@@ -1018,11 +1012,10 @@ export default function ZiliumDashboard() {
                         key={t}
                         type="button"
                         onClick={() => setSelectedTier(t)}
-                        className={`py-2 font-semibold transition ${
-                          selectedTier === t
+                        className={`py-2 font-semibold transition ${selectedTier === t
                             ? "bg-[#10B981] text-black"
                             : "text-white/50 hover:text-white"
-                        }`}
+                          }`}
                       >
                         {TIER_DETAILS[t].note} ZLM
                       </button>

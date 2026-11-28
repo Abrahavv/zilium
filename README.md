@@ -20,8 +20,8 @@ Autonomous AI agents executing high-frequency economic actions on public blockch
 **Zilium ($ZLM)** solves both challenges in a single WebAssembly smart contract on NEAR Protocol by combining:
 - **Strict Deflationary Quotas (1% Burn)** on every dark pool note generation, permanently decreasing total supply.
 - **Monotonically Increasing Floor Price** backed by locked native NEAR in the protocol vault.
-- **True On-Chain Depth-16 Poseidon Merkle Groth16 ZK-SNARKs (`env::alt_bn128_pairing_check`):** Notes bind `tier` inside $C = \text{Poseidon}(\text{nullifier}, \text{secret}, \text{tier})$ and settle via `settle_zk_snark` **without ever passing `commitment_hex`**, completely unlinking sender and recipient wallets.
-- **Shade-TEE Attested x402 Oracle (`env::ed25519_verify`):** Live `/api/x402-inference` orderflow alpha oracle backed by Phala `dstack` / NEAR AI Cloud TEE (`tee/docker-compose.dstack.yaml`), signing every paid inference digest so buyers verify authenticity on-chain via `verify_tee_inference`.
+- **True On-Chain Depth-16 Poseidon Merkle Groth16 ZK-SNARKs (`env::alt_bn128_pairing_check`):** Notes bind `tier` inside $C = \text{Poseidon}(\text{nullifier}, \text{secret}, \text{tier})$ and settle via `settle_zk_snark` or multi-note `settle_zk_snark_batch` **without ever passing `commitment_hex`**, completely unlinking sender and recipient wallets.
+- **Attested Shade-Oracle x402 Gate (`env::ed25519_verify`):** Live `/api/x402-inference` L2 orderflow alpha oracle signing every paid inference digest so buyers verify authenticity on-chain via `verify_tee_inference`, paired with `verify_economic_invariants` for 1-click L1 solvency auditing.
 
 ---
 
@@ -61,8 +61,9 @@ All mechanics have been executed and verified on NEAR Testnet:
 | **1** | **Dynamic Floor-Ratcheting ZLM Extraction** | `extract_zlm()` | [`C5UTz82AXzAYFREmMj53x3VCu9ozzwxJpgo45mSuJRiB`](https://testnet.nearblocks.io/txns/C5UTz82AXzAYFREmMj53x3VCu9ozzwxJpgo45mSuJRiB) |
 | **2** | **Depth-16 Poseidon Merkle Leaf Shield (`1% Burn`)** | `deposit_zk_shield(commitment, tier)` | [`EXBVx1w2bDr92WgbzDHjTuhgdDiUonjzzfrWRQ7yTzHS`](https://testnet.nearblocks.io/txns/EXBVx1w2bDr92WgbzDHjTuhgdDiUonjzzfrWRQ7yTzHS) |
 | **3** | **Zero-Link Merkle Groth16 BN254 Settle (`alt_bn128`)** | `settle_zk_snark(proof, root, nullifier)` | [`9uBaiQ3sYmGxMRPToM6GvXMFBTxxoLLN7eABceZ6Gpb2`](https://testnet.nearblocks.io/txns/9uBaiQ3sYmGxMRPToM6GvXMFBTxxoLLN7eABceZ6Gpb2) |
-| **4** | **Shade-TEE Worker Attestation (`ed25519_verify`)** | `register_tee_worker(pubkey, measurement, quote)` | [`CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT`](https://testnet.nearblocks.io/txns/CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT) |
-| **5** | **Backed Floor Arbitrage Redemption** | `redeem_floor_backing(amount)` | [Verified Monotonic Floor Impact](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet) |
+| **4** | **Atomic Composite Multi-Note Batch (`100 + 10 = 110 ZLM`)** | `settle_zk_snark_batch(items, recipient)` | [`Aqm1LUDx2bWcGS9Lj3GbsLubWcXryEi2NEBJZ1agRLDm`](https://testnet.nearblocks.io/txns/Aqm1LUDx2bWcGS9Lj3GbsLubWcXryEi2NEBJZ1agRLDm) |
+| **5** | **Shade-TEE Worker Attestation (`ed25519_verify`)** | `register_tee_worker(pubkey, measurement, quote)` | [`CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT`](https://testnet.nearblocks.io/txns/CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT) |
+| **6** | **Backed Floor Arbitrage Redemption (`on_redeem_complete`)** | `redeem_floor_backing(amount)` | [Verified Monotonic Floor Impact](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet) |
 
 - **Buyer Agent (Autonomous Quant Execution):** [`buyer-879044.zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/buyer-879044.zilium-clean-1794256999.testnet)
 - **Seller / Relayer Oracle (x402 L2 Orderflow):** [`zilium-oracle-879044.testnet`](https://testnet.nearblocks.io/address/zilium-oracle-879044.testnet)
@@ -106,12 +107,11 @@ Open [http://localhost:3000](http://localhost:3000) to inspect the live SVG topo
 
 ```
 zilium/
+├── .github/workflows/ci.yml        # Automated Rust tests, WASM, Next.js build & live L1 audit
 ├── circuits/                       # Circom 2.0 Depth-16 Poseidon BN254 Groth16 Circuit
 │   ├── zilium_withdraw.circom      # Private (nullifier, secret, path[16]) + 6 Public Signals
 │   ├── verification_key.json       # Groth16 BN254 verification key
 │   └── zilium_withdraw_final.zkey  # Phase-2 proving key (PSE Perpetual Powers of Tau 14)
-├── tee/                            # NEAR Shade Agent / Phala dstack CVM Manifest
-│   └── docker-compose.dstack.yaml  # Intel TDX /var/run/dstack.sock RTMR3 measurement spec
 ├── contract/                       # NEAR Protocol Smart Contract (Rust, near-sdk 5.5.0)
 │   ├── Cargo.toml                  # Target: wasm32-unknown-unknown
 │   └── src/

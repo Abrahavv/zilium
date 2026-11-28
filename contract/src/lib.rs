@@ -12,7 +12,7 @@ use near_sdk::collections::{LazyOption, LookupMap, UnorderedSet};
 use near_sdk::json_types::U128;
 use near_sdk::serde::{Deserialize, Serialize};
 use near_sdk::{
-    env, log, near, AccountId, BorshStorageKey, NearToken, PanicOnDefault, Promise,
+    env, log, near, AccountId, BorshStorageKey, Gas, NearToken, PanicOnDefault, Promise,
     PromiseOrValue,
 };
 
@@ -118,6 +118,34 @@ pub struct TeeWorkerAttestation {
     pub quote_hash_hex: String,
     pub tee_provider: String,
     pub attested_at_ms: u64,
+}
+
+#[near(serializers = [json])]
+#[derive(Clone)]
+pub struct BatchSnarkItem {
+    pub proof: Groth16Proof,
+    pub root_hex: String,
+    pub nullifier_hash_hex: String,
+    pub tier: u8,
+}
+
+#[near(serializers = [json])]
+pub struct EconomicAuditReport {
+    pub cap_invariant_met: bool,
+    pub custody_solvent: bool,
+    pub vault_positive: bool,
+    pub max_supply: U128,
+    pub current_supply: U128,
+    pub circulating_backed_supply: U128,
+    pub unissued_reserve: U128,
+    pub faucet_pool_remaining: U128,
+    pub total_burned: U128,
+    pub near_vault_backing: U128,
+    pub floor_price_yocto_per_zlm: U128,
+    pub merkle_depth: u8,
+    pub indexed_merkle_leaves: u32,
+    pub settled_notes_count: u64,
+    pub active_zk_notes: u64,
 }
 
 fn tee_storage_key(worker_id: &AccountId) -> Vec<u8> {
@@ -455,7 +483,180 @@ impl ZiliumProtocol {
             burn_amount
         );
 
-        Promise::new(caller).transfer(NearToken::from_yoctonear(near_to_return))
+        Promise::new(caller.clone())
+            .transfer(NearToken::from_yoctonear(near_to_return))
+            .then(
+                Self::ext(env::current_account_id())
+                    .with_static_gas(Gas::from_tgas(12))
+                    .on_redeem_complete(caller, U128(burn_amount), U128(near_to_return)),
+            )
+    }
+
+    /// Asynchronous NEAR Promise Callback: Atomically restores burned ZLM and NEAR vault
+    /// reserves if the cross-shard native NEAR transfer fails for any reason.
+    #[private]
+    pub fn on_redeem_complete(
+        &mut self,
+        caller: AccountId,
+        burn_amount: U128,
+        near_returned: U128,
+    ) -> bool {
+        match env::promise_result_checked(0, 64) {
+            Ok(_) => true,
+            Err(_) => {
+                if !self.token.accounts.contains_key(&caller) {
+                    self.token.internal_register_account(&caller);
+                }
+                self.token.internal_deposit(&caller, burn_amount.0);
+                self.total_burned = self.total_burned.saturating_sub(burn_amount.0);
+                self.near_backing_vault = self
+                    .near_backing_vault
+                    .checked_add(near_returned.0)
+                    .expect("Vault restore overflow");
+                log!(
+                    "EVENT_JSON:{{\"standard\":\"nep141\",\"version\":\"1.0.0\",\"event\":\"ft_mint\",\"data\":[{{\"owner_id\":\"{}\",\"amount\":\"{}\",\"memo\":\"Async Redeem Rollback\"}}]}}",
+                    caller,
+                    burn_amount.0
+                );
+                false
+            }
+        }
+    }
+
+    /// Atomic Multi-Note Composite Settlement (`settle_zk_snark_batch`):
+    /// Combines up to 4 Poseidon Merkle notes across any mix of tiers (e.g. 100 + 10 + 10 = 120 ZLM)
+    /// into a single unlinked settlement payout without exposing any `commitment_hex`.
+    pub fn settle_zk_snark_batch(
+        &mut self,
+        items: Vec<BatchSnarkItem>,
+        recipient_id: AccountId,
+        fee_bps: Option<u16>,
+    ) -> U128 {
+        assert!(
+            !items.is_empty() && items.len() <= 4,
+            "Batch size must be between 1 and 4 notes"
+        );
+        let actual_fee_bps = fee_bps.unwrap_or(0);
+        assert!(actual_fee_bps <= 500, "Relayer fee exceeds 500 bps cap");
+
+        let relayer_id = env::predecessor_account_id();
+        let recipient_hash_arr = account_to_bn254_field_le(&recipient_id);
+        let relayer_hash_arr = account_to_bn254_field_le(&relayer_id);
+        let mut fee_bps_arr = [0u8; 32];
+        fee_bps_arr[0..2].copy_from_slice(&actual_fee_bps.to_le_bytes());
+
+        let mut total_gross_payout: u128 = 0;
+
+        // Phase 1 (Checks & Effects): Verify ALL proofs and mark ALL nullifiers spent before any transfer
+        for item in items.iter() {
+            let cfg = get_tier_config(item.tier);
+            let root_vec = hex::decode(&item.root_hex).expect("Invalid root_hex");
+            let nullifier_vec =
+                hex::decode(&item.nullifier_hash_hex).expect("Invalid nullifier_hash_hex");
+            assert_eq!(root_vec.len(), 32, "Merkle root must be 32 bytes");
+            assert_eq!(nullifier_vec.len(), 32, "Nullifier hash must be 32 bytes");
+
+            let mut root_arr = [0u8; 32];
+            root_arr.copy_from_slice(&root_vec);
+            let mut nullifier_arr = [0u8; 32];
+            nullifier_arr.copy_from_slice(&nullifier_vec);
+
+            assert!(
+                self.merkle_tree.is_known_root(&root_arr),
+                "Unknown Poseidon Merkle root in batch"
+            );
+            assert!(
+                !self.nullifiers.contains(&nullifier_arr),
+                "Duplicate or spent nullifier in batch"
+            );
+
+            let mut tier_arr = [0u8; 32];
+            tier_arr[0] = cfg.tier_id;
+
+            assert!(
+                zk_verifier::verify_groth16_bn254(
+                    &item.proof,
+                    &[
+                        root_arr,
+                        nullifier_arr,
+                        tier_arr,
+                        recipient_hash_arr,
+                        relayer_hash_arr,
+                        fee_bps_arr,
+                    ],
+                ),
+                "Invalid Groth16 proof in batch item"
+            );
+
+            self.nullifiers.insert(&nullifier_arr);
+            self.settled_notes_count += 1;
+            total_gross_payout = total_gross_payout
+                .checked_add(cfg.note_amount)
+                .expect("Batch payout overflow");
+        }
+
+        // Phase 2 (Interactions): Single consolidated unlinked payout
+        let relayer_cut = (total_gross_payout * (actual_fee_bps as u128)) / 10_000;
+        let recipient_cut = total_gross_payout.checked_sub(relayer_cut).expect("Fee underflow");
+
+        let contract_id = env::current_account_id();
+        if !self.token.accounts.contains_key(&recipient_id) {
+            self.token.internal_register_account(&recipient_id);
+        }
+        self.token.internal_transfer(
+            &contract_id,
+            &recipient_id,
+            recipient_cut,
+            Some("Zilium V2 Atomic Multi-Note Merkle-Groth16 Settlement".to_string()),
+        );
+
+        if relayer_cut > 0 && relayer_id != recipient_id {
+            if !self.token.accounts.contains_key(&relayer_id) {
+                self.token.internal_register_account(&relayer_id);
+            }
+            self.token.internal_transfer(
+                &contract_id,
+                &relayer_id,
+                relayer_cut,
+                Some("Zilium V2 Batch Relayer Fee".to_string()),
+            );
+        }
+
+        U128(recipient_cut)
+    }
+
+    /// On-Chain Cryptoeconomic & Solvency Self-Audit (`verify_economic_invariants`):
+    /// Proves 21M hard cap, contract custody solvency, and floor backing directly from L1 state.
+    pub fn verify_economic_invariants(&self) -> EconomicAuditReport {
+        let state = self.get_protocol_state();
+        let contract_id = env::current_account_id();
+        let custody_balance = self.token.accounts.get(&contract_id).unwrap_or(0);
+        let min_required_custody = self
+            .unissued_reserve
+            .saturating_add(self.faucet_pool_remaining);
+
+        let cap_invariant_met =
+            self.token.total_supply.checked_add(self.total_burned) == Some(MAX_SUPPLY);
+        let custody_solvent = custody_balance >= min_required_custody;
+        let vault_positive = self.near_backing_vault > 0;
+
+        EconomicAuditReport {
+            cap_invariant_met,
+            custody_solvent,
+            vault_positive,
+            max_supply: U128(MAX_SUPPLY),
+            current_supply: state.current_supply,
+            circulating_backed_supply: state.circulating_backed_supply,
+            unissued_reserve: U128(self.unissued_reserve),
+            faucet_pool_remaining: U128(self.faucet_pool_remaining),
+            total_burned: state.total_burned,
+            near_vault_backing: state.near_vault_backing,
+            floor_price_yocto_per_zlm: state.floor_price_yocto_per_zlm,
+            merkle_depth: merkle::TREE_DEPTH as u8,
+            indexed_merkle_leaves: self.merkle_tree.next_index,
+            settled_notes_count: self.settled_notes_count,
+            active_zk_notes: state.active_zk_notes,
+        }
     }
 
     /// Public read-only protocol telemetry for autonomous agents and terminal UI
@@ -786,5 +987,33 @@ mod tests {
         setup_context(agent_a(), 0);
         contract.faucet_claim();
         contract.faucet_claim();
+    }
+
+    #[test]
+    fn test_economic_invariants_self_audit_and_intent_burn() {
+        setup_context(contract_id(), MIN_GENESIS_BACKING);
+        let mut contract = ZiliumProtocol::new(contract_id());
+
+        setup_context(agent_a(), 0);
+        contract.faucet_claim();
+
+        // Simulate ft_on_transfer intent shield burn
+        let mut c2 = [0u8; 32];
+        c2[0] = 77;
+        setup_context(contract_id(), 0);
+        let msg = format!(
+            "{{\"action\":\"deposit_zk_shield\",\"commitment_hex\":\"{}\",\"tier\":1}}",
+            hex::encode(c2)
+        );
+        let refund = contract.ft_on_transfer(agent_a(), U128(10_100_000), msg);
+        if let PromiseOrValue::Value(v) = refund {
+            assert_eq!(v.0, 0);
+        }
+
+        let audit = contract.verify_economic_invariants();
+        assert!(audit.cap_invariant_met, "21M cap invariant broken");
+        assert!(audit.custody_solvent, "Custody solvency broken");
+        assert!(audit.vault_positive, "Vault backing must be > 0");
+        assert_eq!(audit.indexed_merkle_leaves, 1);
     }
 }

@@ -1,0 +1,62 @@
+name: Zilium V2 Protocol CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  rust-contract-and-zk-audit:
+    name: Rust Contract Tests, WASM Build & Live L1 Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Security Gate — Zero Hardcoded Private Keys
+        run: |
+          if git grep -nE "ed25519:[1-9A-HJ-NP-Za-km-z]{60,}" -- . ':!*.lock'; then
+            echo "FATAL: Hardcoded ed25519 private key detected in repository!"
+            exit 1
+          fi
+          echo "Security Gate Passed: 0 hardcoded keys."
+
+      - name: Install Rust Toolchain & wasm32 Target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo Registry & Target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contract/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('contract/Cargo.lock') }}
+
+      - name: Run Rust Unit & Cryptoeconomic Invariant Tests
+        run: cargo test --manifest-path contract/Cargo.toml
+
+      - name: Compile Optimized Release WASM
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --manifest-path contract/Cargo.toml
+          ls -lh contract/target/wasm32-unknown-unknown/release/zilium_protocol.wasm
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Web Dependencies
+        run: npm --prefix web ci
+
+      - name: Production Next.js Build & Strict Typecheck
+        run: npm --prefix web run build
+
+      - name: Deterministic NEAR Testnet L1 + Groth16 Merkle Verification
+        run: npm --prefix web run verify -- --read-only

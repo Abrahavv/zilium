@@ -183,3 +183,43 @@ export async function fetchTeeWorkerAttestation(
     return null;
   }
 }
+
+export interface EconomicAuditOnChain {
+  cap_invariant_met: boolean;
+  custody_solvent: boolean;
+  vault_positive: boolean;
+  max_supply: string;
+  current_supply: string;
+  circulating_backed_supply: string;
+  unissued_reserve: string;
+  faucet_pool_remaining: string;
+  total_burned: string;
+  near_vault_backing: string;
+  floor_price_yocto_per_zlm: string;
+  merkle_depth: number;
+  indexed_merkle_leaves: number;
+  settled_notes_count: number;
+  active_zk_notes: number;
+}
+
+export async function fetchEconomicAudit(): Promise<EconomicAuditOnChain | null> {
+  try {
+    const data = await callRpcWithFallback({
+      jsonrpc: "2.0",
+      id: "zilium-econ-audit",
+      method: "query",
+      params: {
+        request_type: "call_function",
+        finality: "optimistic",
+        account_id: CONTRACT_ID,
+        method_name: "verify_economic_invariants",
+        args_base64: btoa("{}"),
+      },
+    });
+    if (!data.result?.result) return null;
+    const decoded = new TextDecoder().decode(new Uint8Array(data.result.result));
+    return JSON.parse(decoded);
+  } catch {
+    return null;
+  }
+}

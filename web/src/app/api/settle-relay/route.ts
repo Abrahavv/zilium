@@ -42,7 +42,7 @@ export async function GET() {
     contractId: CONTRACT_ID,
     feeBpsDefault: 0,
     maxFeeBps: 500,
-    supportedModes: ["groth16-merkle16", "nep366-delegate"],
+    supportedModes: ["groth16-merkle16", "groth16-merkle16-batch", "nep366-delegate"],
     configured: Boolean(process.env.TESTNET_RELAYER_KEY || process.env.TESTNET_AGENT_B_KEY),
   });
 }
@@ -67,10 +67,43 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           success: false,
-          error: "Relayer private key not configured in server environment (TESTNET_AGENT_B_KEY)",
+          error: "Relayer private key not configured in server environment (TESTNET_RELAYER_KEY)",
         },
         { status: 503 }
       );
+    }
+
+    const targetRecipient = (body.recipientId || RELAYER_ACCOUNT_ID).trim();
+    const feeBps = Number(body.feeBps || 0);
+
+    // Mode 2: Atomic Multi-Note Composite Settlement (`settle_zk_snark_batch`)
+    if (Array.isArray(body.batchItems) && body.batchItems.length > 0) {
+      const keyStore = new InMemoryKeyStore();
+      const keyPair = KeyPair.fromString(relayerKey as `ed25519:${string}`);
+      await keyStore.setKey("testnet", RELAYER_ACCOUNT_ID, keyPair);
+
+      const near = await connect({ networkId: "testnet", keyStore, nodeUrl: RPC_ENDPOINTS[0] });
+      const account = await near.account(RELAYER_ACCOUNT_ID);
+      const outcome = await account.functionCall({
+        contractId: CONTRACT_ID,
+        methodName: "settle_zk_snark_batch",
+        args: {
+          items: body.batchItems,
+          recipient_id: targetRecipient,
+          fee_bps: feeBps,
+        },
+        gas: BigInt("280000000000000"),
+        attachedDeposit: BigInt("0"),
+      });
+
+      return NextResponse.json({
+        success: true,
+        mode: "groth16-merkle16-batch",
+        txHash: outcome.transaction.hash,
+        signerId: RELAYER_ACCOUNT_ID,
+        recipientId: targetRecipient,
+        notesSettled: body.batchItems.length,
+      });
     }
 
     if (!body.proof || !body.rootHex || !body.nullifierHashHex) {
@@ -83,9 +116,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const targetRecipient = (body.recipientId || RELAYER_ACCOUNT_ID).trim();
     const tier = Number(body.tier || 1);
-    const feeBps = Number(body.feeBps || 0);
 
     const keyStore = new InMemoryKeyStore();
     const keyPair = KeyPair.fromString(relayerKey as `ed25519:${string}`);

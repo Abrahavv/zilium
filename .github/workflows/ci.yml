@@ -45,10 +45,10 @@ jobs:
           cargo build --target wasm32-unknown-unknown --release --manifest-path contract/Cargo.toml
           ls -lh contract/target/wasm32-unknown-unknown/release/zilium_protocol.wasm
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 

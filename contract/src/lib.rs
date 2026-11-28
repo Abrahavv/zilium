@@ -997,7 +997,11 @@ mod tests {
         setup_context(agent_a(), 0);
         contract.faucet_claim();
 
-        // Simulate ft_on_transfer intent shield burn
+        // Simulate NEP-141 ft_transfer_call transferring 10.1 ZLM into contract custody before ft_on_transfer
+        contract
+            .token
+            .internal_transfer(&agent_a(), &contract_id(), 10_100_000, None);
+
         let mut c2 = [0u8; 32];
         c2[0] = 77;
         setup_context(contract_id(), 0);

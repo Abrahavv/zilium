@@ -1,5 +1,6 @@
 export interface ProtocolState {
   current_supply: string;
+  circulating_backed_supply?: string;
   total_burned: string;
   near_vault_backing: string;
   floor_price_yocto_per_zlm: string;
@@ -13,13 +14,10 @@ export interface ZkNoteTicket {
   recipientId: string;
   tier: 1 | 2 | 3;
   timestamp: number;
-  groth16?: {
+  poseidonWitness?: {
+    nullifierDec: string;
+    secretDec: string;
     nullifierHashHex: string;
-    proof: {
-      a_hex: string;
-      b_hex: string;
-      c_hex: string;
-    };
   };
 }
 

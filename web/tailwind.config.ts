@@ -8,10 +8,10 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        mono: ["Consolas", "Monaco", "Courier New", "monospace"],
+        sans: ['"Space Grotesk"', "system-ui", "-apple-system", "sans-serif"],
+        mono: ['"JetBrains Mono"', "ui-monospace", "SFMono-Regular", "monospace"],
       },
     },
   },
   plugins: [],
 };
-

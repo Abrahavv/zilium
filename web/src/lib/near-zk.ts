@@ -1,6 +1,6 @@
 import { ProtocolState, ZkNoteTicket } from "./types";
 
-export const CONTRACT_ID = process.env.NEXT_PUBLIC_CONTRACT_ID || "zilium-clean-1794256999.testnet";
+export const CONTRACT_ID = process.env.NEXT_PUBLIC_CONTRACT_ID || "v2-879044.zilium-clean-1794256999.testnet";
 export const NETWORK_ID = "testnet";
 export const RPC_FALLBACK_URLS = [
   process.env.NEXT_PUBLIC_RPC_URL || "https://near-testnet.drpc.org",
@@ -126,5 +126,60 @@ export async function fetchTokenBalance(accountId: string): Promise<string> {
     return JSON.parse(decoded);
   } catch {
     return "0";
+  }
+}
+
+/**
+ * Fetch ordered Poseidon Merkle leaves (hex commitments) from on-chain incremental Merkle tree
+ * so the client can build a Depth-16 inclusion witness locally without revealing which leaf it owns.
+ */
+export async function fetchMerkleLeaves(fromIndex = 0, limit = 500): Promise<string[]> {
+  const data = await callRpcWithFallback({
+    jsonrpc: "2.0",
+    id: "zilium-merkle-leaves",
+    method: "query",
+    params: {
+      request_type: "call_function",
+      finality: "optimistic",
+      account_id: CONTRACT_ID,
+      method_name: "get_merkle_leaves",
+      args_base64: btoa(JSON.stringify({ from_index: fromIndex, limit })),
+    },
+  });
+  if (!data.result?.result) return [];
+  const decoded = new TextDecoder().decode(new Uint8Array(data.result.result));
+  return JSON.parse(decoded);
+}
+
+export interface TeeWorkerOnChain {
+  worker_id: string;
+  enclave_pubkey_hex: string;
+  code_measurement_hex: string;
+  quote_hash_hex: string;
+  tee_provider: string;
+  attested_at_ms: number;
+}
+
+export async function fetchTeeWorkerAttestation(
+  workerId = process.env.NEXT_PUBLIC_SELLER_AGENT_ID || "zilium-oracle-879044.testnet"
+): Promise<TeeWorkerOnChain | null> {
+  try {
+    const data = await callRpcWithFallback({
+      jsonrpc: "2.0",
+      id: "zilium-tee-worker",
+      method: "query",
+      params: {
+        request_type: "call_function",
+        finality: "optimistic",
+        account_id: CONTRACT_ID,
+        method_name: "get_tee_worker",
+        args_base64: btoa(JSON.stringify({ worker_id: workerId })),
+      },
+    });
+    if (!data.result?.result) return null;
+    const decoded = new TextDecoder().decode(new Uint8Array(data.result.result));
+    return JSON.parse(decoded);
+  } catch {
+    return null;
   }
 }

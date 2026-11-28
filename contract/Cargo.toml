@@ -10,6 +10,9 @@ crate-type = ["cdylib", "rlib"]
 near-sdk = { version = "5.5.0", default-features = false, features = ["legacy", "unit-testing"] }
 near-contract-standards = "5.5.0"
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+light-poseidon = "0.2"
+ark-bn254 = { version = "0.4", default-features = false }
+ark-ff = { version = "0.4", default-features = false }
 
 [profile.release]
 codegen-units = 1

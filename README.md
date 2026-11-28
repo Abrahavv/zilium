@@ -1,13 +1,13 @@
 # Zilium Protocol ($ZLM) - Deterministic Zero-Knowledge Privacy & Autonomous A2A Intent Settlement on NEAR
 
 
-[![NEAR Protocol](https://img.shields.io/badge/NEAR-Testnet%20Verified-00EC97?logo=near&logoColor=black)](https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet)
+[![NEAR Protocol](https://img.shields.io/badge/NEAR-Testnet%20Verified-00EC97?logo=near&logoColor=black)](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet)
 [![Rust](https://img.shields.io/badge/Rust-near--sdk%20v5.5-orange?logo=rust)](https://github.com/near/near-sdk-rs)
 [![Next.js](https://img.shields.io/badge/Next.js-14%20App%20Router-black?logo=next.js)](https://nextjs.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **Hackathon Submission:** Evaluated strictly on the **mechanics**, not the chart.  
-> Live Contract: [`zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet)
+> **Hackathon Submission (V2):** Depth-16 Poseidon Merkle Groth16 BN254 Dark Pool + Live L2 Quant x402 Oracle.  
+> Live V2 Contract: [`v2-879044.zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet)
 
 ---
 
@@ -20,8 +20,8 @@ Autonomous AI agents executing high-frequency economic actions on public blockch
 **Zilium ($ZLM)** solves both challenges in a single WebAssembly smart contract on NEAR Protocol by combining:
 - **Strict Deflationary Quotas (1% Burn)** on every dark pool note generation, permanently decreasing total supply.
 - **Monotonically Increasing Floor Price** backed by locked native NEAR in the protocol vault.
-- **True On-Chain Groth16 BN254 ZK-SNARKs (`env::alt_bn128_pairing_check`):** Commitments are generated over Poseidon (`circomlib`) and settled via `settle_zk_snark` using NEAR's native `alt_bn128_g1_multiexp` and `alt_bn128_pairing_check` host functions—never exposing `nullifier` or `secret` pre-images on-chain.
-- **Native NEP-366 Relayer & Live HTTP `402` (x402) Endpoint:** Real `/api/x402-inference` server returning `402 Payment Required` challenges and settling via Zilium Groth16 proofs before returning AI orderflow alpha.
+- **True On-Chain Depth-16 Poseidon Merkle Groth16 ZK-SNARKs (`env::alt_bn128_pairing_check`):** Notes bind `tier` inside $C = \text{Poseidon}(\text{nullifier}, \text{secret}, \text{tier})$ and settle via `settle_zk_snark` **without ever passing `commitment_hex`**, completely unlinking sender and recipient wallets.
+- **Shade-TEE Attested x402 Oracle (`env::ed25519_verify`):** Live `/api/x402-inference` orderflow alpha oracle backed by Phala `dstack` / NEAR AI Cloud TEE (`tee/docker-compose.dstack.yaml`), signing every paid inference digest so buyers verify authenticity on-chain via `verify_tee_inference`.
 
 ---
 
@@ -43,11 +43,11 @@ $$\text{Floor Price}(t) \ge \text{Floor Price}(t-1)$$
 
 This creates an upward-ratcheting settlement asset where high-frequency dark pool volume structurally hardens the token's backing.
 
-### Law 3: Atomic Unlinked Settlement & MEV Immunity
-* **Commitment & Recipient Binding:** Cryptographic commitments are generated deterministically as $C = \text{SHA256}(\text{nullifier} \parallel \text{secret} \parallel \text{recipient})$ utilizing NEAR's native host cryptographic functions (`env::sha256`) and `alt_bn128`-compatible primitives. Supports both **Bearer Dark Notes** and **Recipient-Bound Dark Notes**.
-* **Anonymity Set & Relayer Decoupling:** Deposits accumulate inside the unified `zilium-clean-1794256999.testnet` liquidity pool across asynchronous time horizons, while settlement execution is decoupled via NEP-366 gasless relayers—preventing gas-payer correlation and breaking direct account-to-account balance transfers on public RPC indexers.
-* **NEP-366 Relayer Front-Running Immunity:** By cryptographically binding the target `recipient` inside the commitment and meta-transaction payload (`settle_zk_intent_gasless`), predatory MEV searchers in the public mempool cannot intercept, front-run, or redirect funds even if they observe the settlement transaction.
-* **Async Reentrancy & Double-Spend Protection:** Designed specifically for NEAR's asynchronous cross-contract promise execution using the **Checks-Effects-Interactions (CEI)** pattern. The contract validates commitments and registers **Spent Nullifiers** in state strictly *before* issuing any token delivery or callback promises.
+### Law 3: Atomic Unlinked Settlement & MEV Immunity (Depth-16 Poseidon Merkle Groth16)
+* **Private Leaf Commitment & Denomination Binding:** Notes are inserted into an on-chain **Depth-16 Incremental Poseidon Merkle Tree** ($2^{16} = 65,536$ note capacity) as $C = \text{Poseidon}(\text{nullifier}, \text{secret}, \text{tier})$ over BN254 $\mathbb{F}_r$. Binding `tier` directly inside the Poseidon leaf mathematically prevents denomination-escalation attacks.
+* **Zero Commitment Linkage at Withdrawal:** Unlike commit-reveal schemes, `settle_zk_snark` **never** accepts `commitment_hex`. The prover supplies only `(proof, root_hex, nullifier_hash_hex, recipient_id, fee_bps, tier)` verified on-chain via NEAR's native `env::alt_bn128_g1_multiexp`, `env::alt_bn128_g1_sum`, and `env::alt_bn128_pairing_check`, proving membership in one of the last 100 valid Merkle roots without revealing which leaf was spent.
+* **Anti-MEV Public Signal Binding:** `recipientHash`, `relayerHash`, and `feeBps` are constrained public inputs in `circuits/zilium_withdraw.circom`. Any mempool attempt to redirect `recipient_id` or inflate `fee_bps` invalidates the BN254 pairing equation on-chain.
+* **Checks-Effects-Interactions (CEI) & Anti-Replay:** `nullifier_hash` is inserted into `nullifiers` strictly *before* any NEP-141 balance mutation, and `/api/x402-inference` enforces persistent `txHash` + `nullifierHash` anti-replay verification against NEAR RPC receipts.
 
 ---
 
@@ -57,15 +57,16 @@ All mechanics have been executed and verified on NEAR Testnet:
 
 | Step | Action | Method | Transaction Hash / Explorer Link |
 | :--- | :--- | :--- | :--- |
-| **0** | **Contract Deploy & Groth16 Upgrade** | `deploy_code` | [`CdaCa4Cz6N6JNSHpMyxsJSZShcAqkCmUwWfNhCqFWS4J`](https://testnet.nearblocks.io/txns/CdaCa4Cz6N6JNSHpMyxsJSZShcAqkCmUwWfNhCqFWS4J) |
-| **1** | **Agent A Faucet Funding** | `faucet_claim()` | [`CwAc2xzJM3EY1QcjnBvNWj5TtD3KpZXUd4Hjpd5Y2JWh`](https://testnet.nearblocks.io/txns/CwAc2xzJM3EY1QcjnBvNWj5TtD3KpZXUd4Hjpd5Y2JWh) |
-| **2** | **ZK Shield Deposit (1% Burn, Poseidon)** | `deposit_zk_shield(commitment)` | [`FqFvpEKvhviZtECoSupXSYRUkAAK6o6nQkoQEC4DBTgY`](https://testnet.nearblocks.io/txns/FqFvpEKvhviZtECoSupXSYRUkAAK6o6nQkoQEC4DBTgY) |
-| **3** | **Groth16 BN254 Settlement (`alt_bn128`)** | `settle_zk_snark(proof)` | [`4Z8CVjbC5c1SFCWVwye8hFp6D5ewcc4BzfXWQ1DUmBWk`](https://testnet.nearblocks.io/txns/4Z8CVjbC5c1SFCWVwye8hFp6D5ewcc4BzfXWQ1DUmBWk) |
-| **4** | **Floor Arbitrage Redemption** | `redeem_floor_backing(amount)` | [Verified Monotonic Floor Impact](https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet) |
+| **0** | **V2 Contract Deploy & Genesis Backing (`0.5 NEAR`)** | `new(owner_id)` | [`G8LEWHAz2g7ENSv745wDMRshgAiNa4AUAtV8k4G3EydM`](https://testnet.nearblocks.io/txns/G8LEWHAz2g7ENSv745wDMRshgAiNa4AUAtV8k4G3EydM) |
+| **1** | **Dynamic Floor-Ratcheting ZLM Extraction** | `extract_zlm()` | [`C5UTz82AXzAYFREmMj53x3VCu9ozzwxJpgo45mSuJRiB`](https://testnet.nearblocks.io/txns/C5UTz82AXzAYFREmMj53x3VCu9ozzwxJpgo45mSuJRiB) |
+| **2** | **Depth-16 Poseidon Merkle Leaf Shield (`1% Burn`)** | `deposit_zk_shield(commitment, tier)` | [`EXBVx1w2bDr92WgbzDHjTuhgdDiUonjzzfrWRQ7yTzHS`](https://testnet.nearblocks.io/txns/EXBVx1w2bDr92WgbzDHjTuhgdDiUonjzzfrWRQ7yTzHS) |
+| **3** | **Zero-Link Merkle Groth16 BN254 Settle (`alt_bn128`)** | `settle_zk_snark(proof, root, nullifier)` | [`9uBaiQ3sYmGxMRPToM6GvXMFBTxxoLLN7eABceZ6Gpb2`](https://testnet.nearblocks.io/txns/9uBaiQ3sYmGxMRPToM6GvXMFBTxxoLLN7eABceZ6Gpb2) |
+| **4** | **Shade-TEE Worker Attestation (`ed25519_verify`)** | `register_tee_worker(pubkey, measurement, quote)` | [`CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT`](https://testnet.nearblocks.io/txns/CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT) |
+| **5** | **Backed Floor Arbitrage Redemption** | `redeem_floor_backing(amount)` | [Verified Monotonic Floor Impact](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet) |
 
-- **Agent Alpha (Buyer / Quant Fund):** [`agent-a.zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/agent-a.zilium-clean-1794256999.testnet)
-- **Agent Beta (Seller / Liquidity Provider):** [`zilium-agent-b.testnet`](https://testnet.nearblocks.io/address/zilium-agent-b.testnet)
-- **Dark Pool Contract Vault:** [`zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet)
+- **Buyer Agent (Autonomous Quant Execution):** [`buyer-879044.zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/buyer-879044.zilium-clean-1794256999.testnet)
+- **Seller / Relayer Oracle (x402 L2 Orderflow):** [`zilium-oracle-879044.testnet`](https://testnet.nearblocks.io/address/zilium-oracle-879044.testnet)
+- **V2 Dark Pool Contract Vault:** [`v2-879044.zilium-clean-1794256999.testnet`](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet)
 
 ---
 
@@ -90,7 +91,7 @@ This will:
 ```bash
 curl -X POST https://near-testnet.drpc.org \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":"1","method":"query","params":{"request_type":"call_function","finality":"optimistic","account_id":"zilium-clean-1794256999.testnet","method_name":"get_protocol_state","args_base64":"e30="}}'
+  -d '{"jsonrpc":"2.0","id":"1","method":"query","params":{"request_type":"call_function","finality":"optimistic","account_id":"v2-879044.zilium-clean-1794256999.testnet","method_name":"get_protocol_state","args_base64":"e30="}}'
 ```
 
 ### Option C: Institutional Interactive Dashboard
@@ -105,14 +106,17 @@ Open [http://localhost:3000](http://localhost:3000) to inspect the live SVG topo
 
 ```
 zilium/
-├── circuits/                       # Circom 2.0 Poseidon BN254 Groth16 Circuit
-│   ├── zilium_withdraw.circom      # Private (nullifier, secret) + Public recipientHash
+├── circuits/                       # Circom 2.0 Depth-16 Poseidon BN254 Groth16 Circuit
+│   ├── zilium_withdraw.circom      # Private (nullifier, secret, path[16]) + 6 Public Signals
 │   ├── verification_key.json       # Groth16 BN254 verification key
-│   └── zilium_withdraw_final.zkey  # Phase-2 proving key
+│   └── zilium_withdraw_final.zkey  # Phase-2 proving key (PSE Perpetual Powers of Tau 14)
+├── tee/                            # NEAR Shade Agent / Phala dstack CVM Manifest
+│   └── docker-compose.dstack.yaml  # Intel TDX /var/run/dstack.sock RTMR3 measurement spec
 ├── contract/                       # NEAR Protocol Smart Contract (Rust, near-sdk 5.5.0)
 │   ├── Cargo.toml                  # Target: wasm32-unknown-unknown
 │   └── src/
-│       ├── lib.rs                  # NEP-141/145/297/366 + ZK Shield + settle_zk_snark + Intents
+│       ├── lib.rs                  # NEP-141/145/297 + Backed Floor + settle_zk_snark + Intents
+│       ├── merkle.rs               # Depth-16 Incremental Poseidon Merkle Tree (100-root history)
 │       └── zk_verifier.rs          # Native alt_bn128_g1_multiexp / g1_sum / pairing_check
 └── web/                            # Next.js 14 Institutional Web Terminal (Bloomberg Dark Pool)
     ├── public/zk/                  # Browser prover artifacts (wasm + zkey)
@@ -137,6 +141,6 @@ zilium/
 - **NEP-145**: Storage Management (`storage_deposit`, `storage_withdraw`, `storage_unregister`).
 - **NEP-148**: Fungible Token Metadata Standard.
 - **NEP-297**: Structured `EVENT_JSON` Logs (`ft_burn` with `"version":"1.0.0"`).
-- **NEP-366**: Delegate Actions & Meta-Transactions (`/api/settle-relay`, `settle_zk_intent_gasless`).
-- **NEAR Intents Receiver**: Native `ft_on_transfer` interface enabling atomic cross-contract calls in a single block.
-- **HTTP 402 (x402)**: Machine-payable inference gate (`/api/x402-inference`) backed by Groth16 `settle_zk_snark` verification.
+- **NEP-366 & Relayer-Bound Groth16**: Gasless meta-transaction broadcast & relayer-bound `settle_zk_snark` (`/api/settle-relay` with cryptographic `relayerHash` + `feeBps` circuit signals).
+- **NEAR Intents Receiver**: Native `ft_on_transfer` interface inserting Poseidon leaves and burning exact 1% in a single atomic block.
+- **HTTP 402 (x402)**: Machine-payable live L2 orderflow alpha gate (`/api/x402-inference`) with on-chain receipt & nullifier anti-replay verification.

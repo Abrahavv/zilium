@@ -11,6 +11,8 @@
     "simulate-agents": "npx tsx src/lib/agent-simulation.ts"
   },
   "dependencies": {
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@fontsource/space-grotesk": "^5.3.0",
     "@near-wallet-selector/core": "^10.1.4",
     "@near-wallet-selector/here-wallet": "^10.1.4",
     "@near-wallet-selector/meteor-wallet": "^10.1.4",

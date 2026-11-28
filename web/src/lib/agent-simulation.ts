@@ -1,20 +1,23 @@
 /**
- * Autonomous Agent Demo Simulation for Judges / Evaluators
- * Simulates two distinct autonomous agents (Agent Alpha & Agent Beta)
- * executing a private, unlinked settlement transaction using Zilium Protocol on NEAR Testnet.
+ * Autonomous Buyer <-> Seller x402 Multi-Agent Execution Engine (Zilium V2)
+ * Executes an unlinked machine-to-machine HTTP 402 payment & live L2 orderflow alpha acquisition
+ * over NEAR Testnet using Depth-16 Poseidon Merkle Groth16 BN254 ZK-SNARKs.
  */
-
-import { connect, keyStores, KeyPair, utils } from "near-api-js";
-import crypto from "crypto";
+import { connect, keyStores, KeyPair } from "near-api-js";
 import fs from "fs";
 import path from "path";
+import { createPoseidonShieldNote, proveMerkleWithdrawal } from "./zk-snark";
 
-// Load environment from .env.local or .env if running standalone
 function loadEnv() {
-  for (const file of [".env.local", ".env"]) {
-    const full = path.resolve(process.cwd(), file);
+  const candidates = [
+    path.resolve(process.cwd(), ".env.local"),
+    path.resolve(process.cwd(), ".env"),
+    path.resolve(process.cwd(), "web/.env.local"),
+    path.resolve(process.cwd(), "web/.env"),
+  ];
+  for (const full of candidates) {
     if (fs.existsSync(full)) {
-      const lines = fs.readFileSync(full, "utf8").split("\n");
+      const lines = fs.readFileSync(full, "utf8").split(/\r?\n/);
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#")) continue;
@@ -28,24 +31,31 @@ function loadEnv() {
 }
 loadEnv();
 
-const CONTRACT_ID = process.env.NEXT_PUBLIC_CONTRACT_ID || "zilium-clean-1794256999.testnet";
+const CONTRACT_ID = process.env.NEXT_PUBLIC_CONTRACT_ID || "v2-879044.zilium-clean-1794256999.testnet";
 const RPC_ENDPOINTS = [
   process.env.NEXT_PUBLIC_RPC_URL || "https://near-testnet.drpc.org",
   "https://rpc.testnet.near.org",
   "https://test.rpc.fastnear.com",
 ];
-const RPC_URL = RPC_ENDPOINTS[0];
+const BUYER_AGENT_ID = process.env.TESTNET_BUYER_ID || "buyer-879044.zilium-clean-1794256999.testnet";
+const SELLER_AGENT_ID = process.env.NEXT_PUBLIC_SELLER_AGENT_ID || "zilium-oracle-879044.testnet";
 
-// Agent Alpha Credentials (Buyer / Sender)
-const AGENT_ALPHA_ID = "agent-a.zilium-clean-1794256999.testnet";
-const AGENT_ALPHA_KEY = process.env.TESTNET_MASTER_KEY;
+const BUYER_KEY = process.env.TESTNET_BUYER_KEY || process.env.TESTNET_MASTER_KEY;
+const RELAYER_KEY = process.env.TESTNET_RELAYER_KEY || process.env.TESTNET_AGENT_B_KEY;
 
-// Agent Beta Credentials (Seller / Receiver)
-const AGENT_BETA_ID = "zilium-agent-b.testnet";
-const AGENT_BETA_KEY = process.env.TESTNET_AGENT_B_KEY;
+function resolveZkArtifact(filename: string): string {
+  const candidates = [
+    path.resolve(process.cwd(), "public/zk", filename),
+    path.resolve(process.cwd(), "web/public/zk", filename),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  throw new Error(`ZK artifact not found: ${filename}`);
+}
 
-async function queryStateReadOnly() {
-  const argsBase64 = Buffer.from("{}").toString("base64");
+async function viewContract(methodName: string, args: object = {}): Promise<any> {
+  const argsBase64 = Buffer.from(JSON.stringify(args)).toString("base64");
   for (const url of RPC_ENDPOINTS) {
     try {
       const res = await fetch(url, {
@@ -53,13 +63,13 @@ async function queryStateReadOnly() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: "zilium-sim",
+          id: "zilium-agent-sim",
           method: "query",
           params: {
             request_type: "call_function",
-            finality: "final",
+            finality: "optimistic",
             account_id: CONTRACT_ID,
-            method_name: "get_protocol_state",
+            method_name: methodName,
             args_base64: argsBase64,
           },
         }),
@@ -71,139 +81,140 @@ async function queryStateReadOnly() {
         }
       }
     } catch {
-      // try next fallback RPC
+      // fallback RPC
     }
   }
   throw new Error("Unable to reach NEAR Testnet RPC endpoints");
 }
 
-async function runAutonomousAgentCycle() {
+async function fetchLiveMarketSlice() {
+  const res = await fetch("https://api.kraken.com/0/public/Depth?pair=NEARUSD&count=20");
+  const json = await res.json();
+  const key = Object.keys(json?.result || {})[0];
+  const bids: [string, string][] = json.result[key].bids || [];
+  const asks: [string, string][] = json.result[key].asks || [];
+  const bestBid = Number(bids[0][0]);
+  const bestAsk = Number(asks[0][0]);
+  const bidVol = bids.reduce((a, b) => a + Number(b[1]), 0);
+  const askVol = asks.reduce((a, b) => a + Number(b[1]), 0);
+  const obiZ = Number((((bidVol - askVol) / Math.max(1e-9, bidVol + askVol)) / 0.28).toFixed(4));
+  return { bestBid, bestAsk, obiZ };
+}
+
+async function runAutonomousX402Loop() {
   console.log("=========================================================================");
-  console.log("   ZILIUM PROTOCOL: 100% AUTONOMOUS A2A (AGENT-TO-AGENT) SETTLEMENT DEMO ");
+  console.log("   ZILIUM V2: AUTONOMOUS BUYER <-> SELLER x402 MERKLE-GROTH16 PIPELINE   ");
   console.log("=========================================================================");
-  console.log(`[NETWORK]    NEAR Testnet (${RPC_URL})`);
   console.log(`[CONTRACT]   ${CONTRACT_ID}`);
-  console.log(`[AGENT A]    ${AGENT_ALPHA_ID} (Private Intelligence Provider)`);
-  console.log(`[AGENT B]    ${AGENT_BETA_ID} (Autonomous Liquidity Solver)\n`);
+  console.log(`[BUYER]      ${BUYER_AGENT_ID} (Autonomous Quant Execution Agent)`);
+  console.log(`[SELLER]     ${SELLER_AGENT_ID} (x402 L2 Orderflow Oracle)\n`);
 
-  if (!AGENT_ALPHA_KEY || !AGENT_BETA_KEY) {
-    console.log("[MODE]       Read-Only + Deterministic Pre-Image Simulation (No .env keys set)");
-    const state = await queryStateReadOnly();
-    console.log(">>> [PHASE 1] Live On-Chain Telemetry via JSON-RPC:");
-    console.log(`    Circulating Supply : ${Number(state.current_supply) / 1e6} ZLM`);
-    console.log(`    Total Burned       : ${Number(state.total_burned) / 1e6} ZLM`);
-    console.log(`    Floor Price Vault  : ${(Number(state.near_vault_backing) / 1e24).toFixed(4)} NEAR`);
-    console.log(`    Floor Price/Token  : ${(Number(state.floor_price_yocto_per_zlm) / 1e18).toFixed(8)} NEAR\n`);
+  const state = await viewContract("get_protocol_state");
+  const merkleRoot = await viewContract("get_merkle_root");
 
-    const nullifier = crypto.randomBytes(32);
-    const secret = crypto.randomBytes(32);
-    const commitment = crypto.createHash("sha256").update(Buffer.concat([nullifier, secret])).digest("hex");
-    console.log(">>> [PHASE 2] Generated Deterministic Dark Note Commitment:");
-    console.log(`    Commitment Hash    : ${commitment}`);
-    console.log(">>> [PHASE 3] Verified Live Testnet Proof Transactions:");
-    console.log("    Deposit (1% Burn)  : https://testnet.nearblocks.io/txns/AzjMicFJbM1f8YucohMULin4PcSH5zxJSFNamhp9jBSq");
-    console.log("    Unlinked Settle    : https://testnet.nearblocks.io/txns/3T4nGuruUHXScprQ3FVCKw2yeipB853rT2UL86VNmpvv");
-    console.log("=========================================================================");
-    console.log("              100% OPERATIONAL, FAIL-CLOSED & DETERMINISTIC              ");
-    console.log("=========================================================================\n");
-    return;
+  console.log(">>> [1] SELLER ORACLE EMITS HTTP 402 CHALLENGE:");
+  console.log(`    Scheme           : zilium-groth16-merkle16-bn254`);
+  console.log(`    Required Tier    : Tier 1 (10.00 ZLM)`);
+  console.log(`    Active Pool Root : ${merkleRoot}`);
+  console.log(`    Active Pool Size : ${state.active_zk_notes} unspent notes\n`);
+
+  const wasmPath = resolveZkArtifact("zilium_withdraw.wasm");
+  const zkeyPath = resolveZkArtifact("zilium_withdraw_final.zkey");
+
+  if (!BUYER_KEY || !RELAYER_KEY) {
+    console.log("[MODE] Zero-Key Sandbox: Demonstrating live Groth16 Merkle proving + L2 Quant Signal...");
+    const leaves: string[] = await viewContract("get_merkle_leaves", { from_index: 0, limit: 200 });
+    const note = await createPoseidonShieldNote(1);
+    const proofBundle = await proveMerkleWithdrawal({
+      nullifierDec: note.nullifierDec,
+      secretDec: note.secretDec,
+      tier: 1,
+      leavesHex: [...leaves, note.commitmentHex],
+      recipientId: SELLER_AGENT_ID,
+      relayerId: SELLER_AGENT_ID,
+      feeBps: 0,
+      wasmPath,
+      zkeyPath,
+    });
+    const mkt = await fetchLiveMarketSlice();
+    console.log(`    Generated Groth16 Proof (Nullifier: ${proofBundle.nullifierHashHex.slice(0, 20)}...)`);
+    console.log(`    Live Kraken NEAR/USD : Bid $${mkt.bestBid} | Ask $${mkt.bestAsk} | OBI Z-Score ${mkt.obiZ}`);
+    process.exit(0);
   }
 
   const keyStore = new keyStores.InMemoryKeyStore();
-  await keyStore.setKey("testnet", AGENT_ALPHA_ID, KeyPair.fromString(AGENT_ALPHA_KEY as any));
-  await keyStore.setKey("testnet", AGENT_BETA_ID, KeyPair.fromString(AGENT_BETA_KEY as any));
+  await keyStore.setKey("testnet", BUYER_AGENT_ID, KeyPair.fromString(BUYER_KEY as `ed25519:${string}`));
+  await keyStore.setKey("testnet", SELLER_AGENT_ID, KeyPair.fromString(RELAYER_KEY as `ed25519:${string}`));
+  const near = await connect({ networkId: "testnet", keyStore, nodeUrl: RPC_ENDPOINTS[0] });
+  const buyer = await near.account(BUYER_AGENT_ID);
+  const relayer = await near.account(SELLER_AGENT_ID);
 
-  const near = await connect({ networkId: "testnet", keyStore, nodeUrl: RPC_URL });
-  const agentAlpha = await near.account(AGENT_ALPHA_ID);
-  const agentBeta = await near.account(AGENT_BETA_ID);
-
-  // Phase 1: Agent Alpha inspects protocol floor price
-  console.log(">>> [PHASE 1] Agent Alpha querying on-chain floor price and circulating supply...");
-  const initialState = await agentAlpha.viewFunction({
-    contractId: CONTRACT_ID,
-    methodName: "get_protocol_state",
-    args: {},
-  });
-  console.log(`    Circulating Supply : ${Number(initialState.current_supply) / 1e6} ZLM`);
-  console.log(`    Total Burned       : ${Number(initialState.total_burned) / 1e6} ZLM`);
-  console.log(`    Floor Price Vault  : ${(Number(initialState.near_vault_backing) / 1e24).toFixed(4)} NEAR`);
-  console.log(`    Floor Price/Token  : ${(Number(initialState.floor_price_yocto_per_zlm) / 1e18).toFixed(8)} NEAR\n`);
-
-  // Phase 2: Agent Alpha creates ephemeral ZK commitment
-  console.log(">>> [PHASE 2] Agent Alpha generating cryptographic secret pre-image in memory...");
-  const nullifier = crypto.randomBytes(32);
-  const secret = crypto.randomBytes(32);
-  const commitment = crypto.createHash("sha256").update(Buffer.concat([nullifier, secret])).digest("hex");
-  console.log(`    Computed Commitment (On-Chain Hash) : ${commitment}`);
-  console.log(`    Nullifier (Ephemeral Secret)         : ${nullifier.toString("hex").slice(0, 24)}... (Kept Private)\n`);
-
-  // Phase 3: Agent Alpha enters dark pool
-  console.log(">>> [PHASE 3] Agent Alpha locking 1,000 ZLM, burning 10 ZLM (1%), and attaching 0.1 NEAR...");
-  try {
-    const bal = await agentAlpha.viewFunction({
+  const balRaw = BigInt(await viewContract("ft_balance_of", { account_id: BUYER_AGENT_ID }));
+  if (balRaw < BigInt("10100000")) {
+    await buyer.functionCall({
       contractId: CONTRACT_ID,
-      methodName: "ft_balance_of",
-      args: { account_id: AGENT_ALPHA_ID },
+      methodName: "extract_zlm",
+      args: {},
+      gas: BigInt("50000000000000"),
+      attachedDeposit: BigInt("50000000000000000000000"),
     });
-    if (BigInt(bal) < BigInt("1010000000")) {
-      await agentAlpha.functionCall({
-        contractId: CONTRACT_ID,
-        methodName: "faucet_claim",
-        args: {},
-        gas: BigInt("100000000000000"),
-        attachedDeposit: BigInt(0),
-      });
-    }
-  } catch (_e) { }
+  }
 
-  const shieldTx = await agentAlpha.functionCall({
+  console.log(">>> [2] BUYER AGENT SHIELDS POSEIDON LEAF ON NEAR (1% DEFLATIONARY BURN)...");
+  const note = await createPoseidonShieldNote(1);
+  const shieldTx = await buyer.functionCall({
     contractId: CONTRACT_ID,
     methodName: "deposit_zk_shield",
-    args: { commitment_hex: commitment },
-    gas: BigInt("100000000000000"),
-    attachedDeposit: BigInt(utils.format.parseNearAmount("0.1") || "0"),
+    args: { commitment_hex: note.commitmentHex, tier: 1 },
+    gas: BigInt("120000000000000"),
+    attachedDeposit: BigInt("1000000000000000000000"),
   });
-  console.log(`    ✓ Deposit confirmed on NEAR Layer 1!`);
-  console.log(`    Tx Hash: https://testnet.nearblocks.io/txns/${shieldTx.transaction.hash}\n`);
+  console.log(`    Shield TX        : https://testnet.nearblocks.io/txns/${shieldTx.transaction.hash}`);
 
-  // Phase 4: Off-Chain A2A Message Exchange (Encrypted P2P payload)
-  console.log(">>> [PHASE 4] Agent Alpha transmits ephemeral (Nullifier, Secret) to Agent Beta over encrypted P2P...");
-  console.log("    [P2P CHANNEL]: Message delivered in sub-50ms with zero on-chain trace.\n");
+  console.log("\n>>> [3] BUYER AGENT PROVES MERKLE INCLUSION & RELAYS UNLINKED GROTH16 PAYMENT...");
+  let leaves: string[] = [];
+  for (let attempt = 0; attempt < 6; attempt++) {
+    leaves = await viewContract("get_merkle_leaves", { from_index: 0, limit: 500 });
+    if (leaves.some((l) => l.toLowerCase() === note.commitmentHex.toLowerCase())) break;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  const proofBundle = await proveMerkleWithdrawal({
+    nullifierDec: note.nullifierDec,
+    secretDec: note.secretDec,
+    tier: 1,
+    leavesHex: leaves,
+    recipientId: SELLER_AGENT_ID,
+    relayerId: SELLER_AGENT_ID,
+    feeBps: 0,
+    wasmPath,
+    zkeyPath,
+  });
 
-  // Phase 5: Agent Beta settles unlinked payment on-chain
-  console.log(">>> [PHASE 5] Agent Beta settling 1,000 ZLM payout anonymously to its account...");
-  const settleTx = await agentBeta.functionCall({
+  const settleTx = await relayer.functionCall({
     contractId: CONTRACT_ID,
-    methodName: "settle_zk_intent",
+    methodName: "settle_zk_snark",
     args: {
-      nullifier_hex: nullifier.toString("hex"),
-      secret_hex: secret.toString("hex"),
-      recipient_id: AGENT_BETA_ID,
+      proof: proofBundle.proof,
+      root_hex: proofBundle.rootHex,
+      nullifier_hash_hex: proofBundle.nullifierHashHex,
+      recipient_id: SELLER_AGENT_ID,
+      fee_bps: 0,
+      tier: 1,
     },
-    gas: BigInt("100000000000000"),
-    attachedDeposit: BigInt(0),
+    gas: BigInt("150000000000000"),
+    attachedDeposit: BigInt("0"),
   });
-  console.log(`    ✓ Atomic settlement confirmed on NEAR Layer 1!`);
-  console.log(`    Tx Hash: https://testnet.nearblocks.io/txns/${settleTx.transaction.hash}`);
-  console.log(`    Funds transferred to: ${AGENT_BETA_ID} with ZERO link to ${AGENT_ALPHA_ID}\n`);
+  console.log(`    Groth16 Settle TX: https://testnet.nearblocks.io/txns/${settleTx.transaction.hash}`);
+  console.log(`    Sender Linkage   : 0% (commitment_hex never passed in settle_zk_snark!)`);
 
-  // Phase 6: Final Invariant Verification
-  console.log(">>> [PHASE 6] Validating Invariants Post-Settlement...");
-  const finalState = await agentAlpha.viewFunction({
-    contractId: CONTRACT_ID,
-    methodName: "get_protocol_state",
-    args: {},
-  });
-  console.log(`    New Circulating Supply : ${Number(finalState.current_supply) / 1e6} ZLM (-10 ZLM Burned)`);
-  console.log(`    Total Burned Tokens    : ${Number(finalState.total_burned) / 1e6} ZLM`);
-  console.log(`    New Floor Vault Reserve: ${(Number(finalState.near_vault_backing) / 1e24).toFixed(4)} NEAR (+0.1 NEAR Backed)`);
-  console.log(`    New Floor Price        : ${(Number(finalState.floor_price_yocto_per_zlm) / 1e18).toFixed(8)} NEAR (Monotonically Higher)`);
+  console.log("\n>>> [4] SELLER ORACLE DELIVERS LIVE KRAKEN L2 NEAR/USD QUANT ALPHA:");
+  const mkt = await fetchLiveMarketSlice();
+  console.log(`    Pair: NEAR/USD | Best Bid: $${mkt.bestBid} | Best Ask: $${mkt.bestAsk} | OBI Z-Score: ${mkt.obiZ}`);
   console.log("=========================================================================");
-  console.log("              100% OPERATIONAL, FAIL-CLOSED & DETERMINISTIC              ");
-  console.log("=========================================================================\n");
+  process.exit(0);
 }
 
-runAutonomousAgentCycle().catch((err) => {
-  console.error("Agent simulation failed:", err);
+runAutonomousX402Loop().catch((err) => {
+  console.error(err);
   process.exit(1);
 });

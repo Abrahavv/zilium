@@ -5,78 +5,65 @@ import {
   generateZkCommitment,
   fetchProtocolTelemetry,
   fetchTokenBalance,
+  fetchMerkleLeaves,
+  fetchTeeWorkerAttestation,
+  TeeWorkerOnChain,
   CONTRACT_ID,
 } from "@/lib/near-zk";
-import { generateGroth16NoteAndProof } from "@/lib/zk-snark";
+import { createPoseidonShieldNote, proveMerkleWithdrawal } from "@/lib/zk-snark";
 import { getWalletSelector } from "@/lib/wallet";
 import { DeterministicZiliumEngine } from "@/lib/state-machine";
 import { ProtocolState, ZkNoteTicket } from "@/lib/types";
 import {
-  Shield,
-  Flame,
-  ArrowRight,
-  Lock,
-  Cpu,
-  CheckCircle2,
-  Coins,
-  TrendingUp,
-  Zap,
-  Terminal as TerminalIcon,
-  Wallet,
-  LogOut,
-  ExternalLink,
+  ArrowUpRight,
   Copy,
   Check,
   X,
-  Swords,
-  AlertTriangle,
-  Eye,
-  EyeOff,
-  ShieldAlert,
-  BarChart3,
-  Layers,
-  Activity,
-  ArrowUpRight,
-  PieChart,
-  Database,
-  Radio,
-  Sparkles,
-  Timer,
+  Wallet,
+  LogOut,
+  Terminal as TerminalIcon,
+  Lock,
+  ArrowRight,
+  ShieldCheck,
+  AlertOctagon,
+  Cpu,
 } from "lucide-react";
 import type { WalletSelector } from "@near-wallet-selector/core";
 import type { WalletSelectorModal } from "@near-wallet-selector/modal-ui";
 
 type ActiveTab = "TERMINAL" | "ATTACK_SIM" | "TELEMETRY" | "STATS";
 
+const SELLER_ORACLE_ID =
+  process.env.NEXT_PUBLIC_SELLER_AGENT_ID || "zilium-oracle-879044.testnet";
+
 function parseNearError(err: unknown): string {
   if (!err) return "Unknown transaction error";
   const str = err instanceof Error ? err.message : String(err);
 
   if (str.includes("Faucet already claimed")) {
-    return "Faucet already claimed for this account. You have tokens and can proceed to Step 02 (Shield).";
+    return "Sandbox faucet already claimed (1x per account). Click 'Extract Backed ZLM (+0.05 NEAR)' to issue more ZLM at floor.";
   }
   if (str.includes("doesn't have enough balance") || str.includes("not enough balance")) {
-    return "Insufficient ZLM balance. Please check your available balance or click MAX.";
+    return "Insufficient ZLM balance for selected note tier.";
   }
-  if (str.includes("Preimage does not match any active commitment") || str.includes("Invalid ZK proof")) {
-    return "Invalid ZK proof: Preimage does not match active commitment. Note must be newly shielded in Step 02 for this recipient.";
+  if (str.includes("Invalid Groth16") || str.includes("Merkle root")) {
+    return "Groth16 Merkle proof rejected on-chain. Shield a fresh Poseidon note in Step 02.";
   }
-  if (str.includes("Nullifier already settled") || str.includes("Double-spend")) {
-    return "Double-spend prevented: This ZK note has already been claimed on Testnet.";
-  }
-  if (str.includes("Faucet tokens timelocked")) {
-    return "Sybil protection: Faucet tokens are timelocked before floor redemption.";
+  if (str.includes("Nullifier already spent") || str.includes("Double-spend")) {
+    return "Double-spend blocked: Nullifier hash already recorded on NEAR.";
   }
   if (str.includes("User rejected") || str.includes("user rejected") || str.includes("cancelled")) {
     return "Transaction cancelled in wallet.";
   }
 
-  const match = str.match(/(?:ExecutionError":"Smart contract panicked: (?:panicked at [^:]+:\d+:\d+:\n)?|panicked at [^:]+:\d+:\d+:\n?)([^"\\]+)/);
+  const match = str.match(
+    /(?:ExecutionError":"Smart contract panicked: (?:panicked at [^:]+:\d+:\d+:\n)?|panicked at [^:]+:\d+:\d+:\n?)([^"\\]+)/
+  );
   if (match && match[1]) {
     return match[1].trim();
   }
 
-  return str.length > 120 ? str.slice(0, 120) + "..." : str;
+  return str.length > 140 ? str.slice(0, 140) + "..." : str;
 }
 
 export default function ZiliumDashboard() {
@@ -84,28 +71,37 @@ export default function ZiliumDashboard() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("TERMINAL");
   const [mode, setMode] = useState<"SIMULATION" | "LIVE_TESTNET">("LIVE_TESTNET");
   const [telemetry, setTelemetry] = useState<ProtocolState>({
-    current_supply: "20999920000000",
-    total_burned: "80000000",
-    near_vault_backing: "2000000000000000000000000",
-    floor_price_yocto_per_zlm: "95238466666666666",
-    active_zk_notes: 0,
+    current_supply: "20999999800000",
+    circulating_backed_supply: "5497300000",
+    total_burned: "200000",
+    near_vault_backing: "552000000000000000000000",
+    floor_price_yocto_per_zlm: "100412930000000000000",
+    active_zk_notes: 1,
   });
+
+  const [teeWorker, setTeeWorker] = useState<TeeWorkerOnChain | null>(null);
+  const [x402ProbeResult, setX402ProbeResult] = useState<Record<string, unknown> | null>(null);
 
   const [walletAccountId, setWalletAccountId] = useState<string | null>(null);
   const [walletSelector, setWalletSelector] = useState<WalletSelector | null>(null);
   const [walletModal, setWalletModal] = useState<WalletSelectorModal | null>(null);
 
-  const [userBalance, setUserBalance] = useState("2000000000");
-  const [treasuryBalance, setTreasuryBalance] = useState("20979920000000");
-  const [agentBBalance, setAgentBBalance] = useState("20000000000");
+  const [userBalance, setUserBalance] = useState("0");
+  const [treasuryBalance, setTreasuryBalance] = useState("20999502500000");
+  const [agentBBalance, setAgentBBalance] = useState("10000000");
   const [activeNote, setActiveNote] = useState<ZkNoteTicket | null>(null);
 
-  const [recipientAgent, setRecipientAgent] = useState("zilium-agent-b.testnet");
-  const [selectedTier, setSelectedTier] = useState<1 | 2 | 3>(2);
-  const [redeemAmountZlm, setRedeemAmountZlm] = useState("1000");
+  const [recipientAgent, setRecipientAgent] = useState(SELLER_ORACLE_ID);
+  const [selectedTier, setSelectedTier] = useState<1 | 2 | 3>(1);
+  const [redeemAmountZlm, setRedeemAmountZlm] = useState("10");
   const [txHash, setTxHash] = useState<string | null>(null);
+  const [lastTxTimestampMs, setLastTxTimestampMs] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
-  const [toastMessage, setToastMessage] = useState<{ text: string; type: "success" | "error" | "info"; txHash?: string } | null>(null);
+  const [toastMessage, setToastMessage] = useState<{
+    text: string;
+    type: "success" | "error" | "info";
+    txHash?: string;
+  } | null>(null);
   const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
@@ -121,7 +117,7 @@ export default function ZiliumDashboard() {
     toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
       toastTimerRef.current = null;
-    }, 5000);
+    }, 6000);
   };
 
   const copyToClipboard = (text: string, fieldId: string) => {
@@ -132,30 +128,36 @@ export default function ZiliumDashboard() {
     }
   };
 
+  const rpcVerifyCurl = useMemo(
+    () =>
+      `curl -s -X POST https://near-testnet.drpc.org -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":"1","method":"query","params":{"request_type":"call_function","finality":"optimistic","account_id":"${CONTRACT_ID}","method_name":"get_protocol_state","args_base64":"e30="}}'`,
+    []
+  );
+
   const runParallelAttackSimulation = async () => {
     if (isSimulatingAttack) return;
     setIsSimulatingAttack(true);
     setAttackProgress(0);
     setAttackStep("TRANSMITTING");
-    notify("Initiating Agent-to-Agent Payment Intent (Alpha -> Beta)...", "info");
+    notify("Dispatching parallel x402 inference payment: Public EVM/SPL vs Zilium Merkle-Groth16 + TEE...", "info");
 
     for (let p = 5; p <= 45; p += 5) {
       setAttackProgress(p);
-      await new Promise((r) => setTimeout(r, 70));
+      await new Promise((r) => setTimeout(r, 65));
     }
 
     setAttackStep("INTERCEPTED");
-    notify("Phase 2: Mempool Sniffer intercepted cleartext x402 intent! Zilium ZK air-gap active.", "error");
+    notify("Public x402 cleartext intent intercepted in mempool. Zilium Merkle air-gap leaked 0 bytes.", "error");
 
     for (let p = 50; p <= 90; p += 5) {
       setAttackProgress(p);
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 75));
     }
 
     setAttackProgress(100);
     setAttackStep("RESOLVED");
     setIsSimulatingAttack(false);
-    notify("Phase 3: Public x402 hijacked (-2.4% MEV). Zilium settled blindly (<50ms).", "success");
+    notify("Public x402 front-run (-2.4% MEV loss). Zilium settled unlinked via alt_bn128_pairing_check.", "success");
   };
 
   useEffect(() => {
@@ -166,13 +168,15 @@ export default function ZiliumDashboard() {
       setWalletModal(modal);
 
       const state = selector.store.getState();
-      const activeAccount = state.accounts.find((a) => a.active)?.accountId || state.accounts[0]?.accountId || null;
+      const activeAccount =
+        state.accounts.find((a) => a.active)?.accountId || state.accounts[0]?.accountId || null;
       if (activeAccount) {
         setWalletAccountId(activeAccount);
       }
 
       selector.store.observable.subscribe((nextState) => {
-        const nextAccount = nextState.accounts.find((a) => a.active)?.accountId || nextState.accounts[0]?.accountId || null;
+        const nextAccount =
+          nextState.accounts.find((a) => a.active)?.accountId || nextState.accounts[0]?.accountId || null;
         setWalletAccountId(nextAccount);
       });
     });
@@ -192,14 +196,16 @@ export default function ZiliumDashboard() {
     }
 
     try {
-      const [state, treasury, agentB] = await Promise.all([
+      const [state, treasury, agentB, tee] = await Promise.all([
         fetchProtocolTelemetry(),
         fetchTokenBalance(CONTRACT_ID),
-        fetchTokenBalance("zilium-agent-b.testnet"),
+        fetchTokenBalance(SELLER_ORACLE_ID),
+        fetchTeeWorkerAttestation(SELLER_ORACLE_ID),
       ]);
       setTelemetry(state);
       setTreasuryBalance(treasury);
       setAgentBBalance(agentB);
+      setTeeWorker(tee);
       if (walletAccountId) {
         const bal = await fetchTokenBalance(walletAccountId);
         setUserBalance(bal);
@@ -212,30 +218,34 @@ export default function ZiliumDashboard() {
 
   useEffect(() => {
     syncState();
-    if (mode === "LIVE_TESTNET") {
-      const interval = setInterval(syncState, 15000);
-      return () => clearInterval(interval);
-    }
-  }, [syncState, mode]);
+    const timer = setInterval(syncState, 12000);
+    return () => clearInterval(timer);
+  }, [syncState]);
 
   const handleConnectWallet = () => {
     if (walletModal) {
       walletModal.show();
+    } else {
+      notify("Initializing NEAR Wallet Selector...", "info");
     }
   };
 
   const handleSignOut = async () => {
-    if (walletSelector) {
-      const wallet = await walletSelector.wallet();
-      await wallet.signOut();
-      setWalletAccountId(null);
-      notify("Wallet disconnected", "info");
-    }
+    if (!walletSelector) return;
+    const wallet = await walletSelector.wallet();
+    await wallet.signOut();
+    setWalletAccountId(null);
+    setUserBalance("0");
+    notify("Wallet disconnected", "info");
   };
 
-  const callContractMethod = async (methodName: string, args: Record<string, unknown>, attachedYocto = "0") => {
+  const callContractMethod = async (
+    methodName: string,
+    args: Record<string, unknown>,
+    attachedYocto = "0"
+  ) => {
     if (!walletSelector || !walletAccountId) {
-      throw new Error("Please connect your NEAR Testnet Wallet first");
+      throw new Error("Connect your NEAR Testnet Wallet first");
     }
     const { actionCreators } = await import("@near-wallet-selector/core");
     const wallet = await walletSelector.wallet();
@@ -246,25 +256,54 @@ export default function ZiliumDashboard() {
         actionCreators.functionCall(
           methodName,
           args,
-          BigInt("100000000000000"),
+          BigInt("150000000000000"),
           BigInt(attachedYocto)
         ),
       ],
     });
-    const txObj = outcome as { transaction?: { hash: string }; transaction_outcome?: { id: string } } | undefined;
+    const txObj = outcome as
+      | { transaction?: { hash: string }; transaction_outcome?: { id: string } }
+      | undefined;
     return txObj?.transaction?.hash || txObj?.transaction_outcome?.id || "verified";
   };
 
-  const TIER_DETAILS = useMemo(() => ({
-    1: { name: "Micro", note: "10", burn: "0.1", near: "0.001", totalZlm: "10.1", yoctoNear: "1000000000000000000000", rawZlm: BigInt("10100000") },
-    2: { name: "Standard", note: "100", burn: "1.0", near: "0.01", totalZlm: "101.0", yoctoNear: "10000000000000000000000", rawZlm: BigInt("101000000") },
-    3: { name: "Macro", note: "1,000", burn: "10.0", near: "0.1", totalZlm: "1,010.0", yoctoNear: "100000000000000000000000", rawZlm: BigInt("1010000000") },
-  }), []);
+  const TIER_DETAILS = useMemo(
+    () => ({
+      1: {
+        name: "Micro",
+        note: "10",
+        burn: "0.1",
+        near: "0.001",
+        totalZlm: "10.1",
+        yoctoNear: "1000000000000000000000",
+        rawZlm: BigInt("10100000"),
+      },
+      2: {
+        name: "Standard",
+        note: "100",
+        burn: "1.0",
+        near: "0.01",
+        totalZlm: "101.0",
+        yoctoNear: "10000000000000000000000",
+        rawZlm: BigInt("101000000"),
+      },
+      3: {
+        name: "Macro",
+        note: "1,000",
+        burn: "10.0",
+        near: "0.1",
+        totalZlm: "1,010.0",
+        yoctoNear: "100000000000000000000000",
+        rawZlm: BigInt("1010000000"),
+      },
+    }),
+    []
+  );
 
   const handleFaucet = async () => {
     if (mode === "LIVE_TESTNET" && !walletAccountId) {
       handleConnectWallet();
-      notify("Please connect your NEAR Testnet wallet first", "info");
+      notify("Connect your NEAR Testnet wallet to claim 200 pre-backed ZLM", "info");
       return;
     }
     setLoading(true);
@@ -272,7 +311,35 @@ export default function ZiliumDashboard() {
       if (mode === "LIVE_TESTNET" && walletAccountId) {
         const hash = await callContractMethod("faucet_claim", {});
         setTxHash(hash);
-        notify("Claimed 1,000 ZLM from Genesis Treasury!", "success", hash);
+        setLastTxTimestampMs(Date.now());
+        notify("Claimed 200 pre-backed ZLM (Floor Price invariant preserved)", "success", hash);
+        await syncState();
+        setTimeout(syncState, 2000);
+      } else {
+        const res = engine.faucetClaim("agent-demo.testnet");
+        syncState();
+        notify(res.message, "success");
+      }
+    } catch (err: unknown) {
+      notify(parseNearError(err), "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleExtractZlm = async () => {
+    if (mode === "LIVE_TESTNET" && !walletAccountId) {
+      handleConnectWallet();
+      notify("Connect your NEAR Testnet wallet to extract ZLM", "info");
+      return;
+    }
+    setLoading(true);
+    try {
+      if (mode === "LIVE_TESTNET" && walletAccountId) {
+        const hash = await callContractMethod("extract_zlm", {}, "50000000000000000000000");
+        setTxHash(hash);
+        setLastTxTimestampMs(Date.now());
+        notify("Extracted NEAR-backed ZLM at >= Floor Price (+0.05 NEAR locked)", "success", hash);
         await syncState();
         setTimeout(syncState, 2000);
       } else {
@@ -290,38 +357,41 @@ export default function ZiliumDashboard() {
   const handleShieldDeposit = async () => {
     if (mode === "LIVE_TESTNET" && !walletAccountId) {
       handleConnectWallet();
-      notify("Please connect your NEAR Testnet wallet first", "info");
+      notify("Connect your NEAR Testnet wallet first", "info");
       return;
     }
     const currentBal = BigInt(userBalance || "0");
     const cfg = TIER_DETAILS[selectedTier];
     if (currentBal < cfg.rawZlm) {
       const avail = (Number(currentBal) / 1_000_000).toFixed(2);
-      notify(`Insufficient balance. Tier ${cfg.name} requires ${cfg.totalZlm} ZLM (you have ${avail} ZLM). Claim from Faucet or select a lower tier.`, "error");
+      notify(
+        `Insufficient balance: Tier ${cfg.name} requires ${cfg.totalZlm} ZLM (wallet has ${avail} ZLM).`,
+        "error"
+      );
       return;
     }
     setLoading(true);
     try {
       let ticket: ZkNoteTicket;
       if (mode === "LIVE_TESTNET" && walletAccountId) {
-        const targetRec = recipientAgent.trim() || "zilium-agent-b.testnet";
-        const snark = await generateGroth16NoteAndProof(targetRec);
+        const targetRec = recipientAgent.trim() || SELLER_ORACLE_ID;
+        const poseidonNote = await createPoseidonShieldNote(selectedTier);
         ticket = {
-          nullifierHex: snark.nullifierHashHex,
-          secretHex: "0".repeat(64), // Never stored or exposed in plaintext
-          commitmentHex: snark.commitmentHex,
+          nullifierHex: poseidonNote.nullifierHashHex,
+          secretHex: "0".repeat(64),
+          commitmentHex: poseidonNote.commitmentHex,
           recipientId: targetRec,
           tier: selectedTier,
           timestamp: Date.now(),
-          groth16: {
-            nullifierHashHex: snark.nullifierHashHex,
-            proof: snark.proof,
+          poseidonWitness: {
+            nullifierDec: poseidonNote.nullifierDec,
+            secretDec: poseidonNote.secretDec,
+            nullifierHashHex: poseidonNote.nullifierHashHex,
           },
         };
       } else {
         ticket = await generateZkCommitment(recipientAgent, selectedTier);
       }
-      setActiveNote(ticket);
 
       if (mode === "LIVE_TESTNET" && walletAccountId) {
         const hash = await callContractMethod(
@@ -329,8 +399,14 @@ export default function ZiliumDashboard() {
           { commitment_hex: ticket.commitmentHex, tier: selectedTier },
           cfg.yoctoNear
         );
+        setActiveNote(ticket);
         setTxHash(hash);
-        notify(`Tier ${cfg.name} Groth16 ZK Note Deposited (${cfg.burn} ZLM Burn + Floor Raised)!`, "success", hash);
+        setLastTxTimestampMs(Date.now());
+        notify(
+          `Poseidon leaf inserted in Depth-16 Merkle tree (-${cfg.burn} ZLM burned, +${cfg.near} NEAR vault)`,
+          "success",
+          hash
+        );
         await syncState();
         setTimeout(syncState, 2000);
       } else {
@@ -339,8 +415,9 @@ export default function ZiliumDashboard() {
           notify(res.message, "error");
           return;
         }
+        setActiveNote(ticket);
         syncState();
-        notify(`Note Shielded: ${cfg.note} ZLM locked, ${cfg.burn} ZLM burned, +${cfg.near} NEAR backed`, "success");
+        notify(`Shielded ${cfg.note} ZLM in local sandbox (-${cfg.burn} ZLM burned)`, "success");
       }
     } catch (err: unknown) {
       notify(parseNearError(err), "error");
@@ -351,39 +428,55 @@ export default function ZiliumDashboard() {
 
   const handleSettleZkIntent = async () => {
     if (!activeNote) return;
-    const targetRecipient = recipientAgent.trim() || "zilium-agent-b.testnet";
+    const targetRecipient = recipientAgent.trim() || SELLER_ORACLE_ID;
     const targetTier = activeNote.tier || selectedTier;
     setLoading(true);
     try {
       if (mode === "LIVE_TESTNET") {
-        // True Dark Pool: Dispatch settlement via Groth16 SNARK (alt_bn128_pairing_check) or Commit-Reveal relayer
-        const payload = activeNote.groth16
-          ? {
-            proof: activeNote.groth16.proof,
-            commitmentHex: activeNote.commitmentHex,
-            nullifierHashHex: activeNote.groth16.nullifierHashHex,
-            recipientId: targetRecipient,
-            tier: targetTier,
-          }
-          : {
-            nullifierHex: activeNote.nullifierHex,
-            secretHex: activeNote.secretHex,
-            recipientId: targetRecipient,
-            tier: targetTier,
-          };
+        if (!activeNote.poseidonWitness) {
+          throw new Error("Missing Poseidon witness; shield a fresh note in Step 02");
+        }
+        notify("Building Depth-16 Merkle path & generating Groth16 BN254 proof in browser...", "info");
+        const relayerInfoRes = await fetch("/api/settle-relay");
+        const relayerInfo = await relayerInfoRes.json();
+        const relayerId = relayerInfo.relayerId || SELLER_ORACLE_ID;
+
+        let leavesHex = await fetchMerkleLeaves(0, 500);
+        if (!leavesHex.some((l) => l.toLowerCase() === activeNote.commitmentHex.toLowerCase())) {
+          await new Promise((r) => setTimeout(r, 1500));
+          leavesHex = await fetchMerkleLeaves(0, 500);
+        }
+
+        const proofBundle = await proveMerkleWithdrawal({
+          nullifierDec: activeNote.poseidonWitness.nullifierDec,
+          secretDec: activeNote.poseidonWitness.secretDec,
+          tier: targetTier,
+          leavesHex,
+          recipientId: targetRecipient,
+          relayerId,
+          feeBps: 0,
+        });
 
         const res = await fetch("/api/settle-relay", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            proof: proofBundle.proof,
+            rootHex: proofBundle.rootHex,
+            nullifierHashHex: proofBundle.nullifierHashHex,
+            recipientId: targetRecipient,
+            feeBps: 0,
+            tier: targetTier,
+          }),
         });
         const data = await res.json();
         if (!res.ok || !data.success) {
-          throw new Error(data.error || "Relayed settlement failed");
+          throw new Error(data.error || "Relayed Groth16 Merkle settlement failed");
         }
         setTxHash(data.txHash);
+        setLastTxTimestampMs(Date.now());
         notify(
-          `Settled via ${data.mode === "groth16-snark" ? "Groth16 alt_bn128" : data.signerId}! Delivered ${TIER_DETAILS[targetTier].note} ZLM to ${targetRecipient}`,
+          `Groth16 alt_bn128_pairing_check passed! Delivered ${TIER_DETAILS[targetTier].note} ZLM with 0% commitment linkage.`,
           "success",
           data.txHash
         );
@@ -414,7 +507,7 @@ export default function ZiliumDashboard() {
   const handleRedeemFloor = async () => {
     if (mode === "LIVE_TESTNET" && !walletAccountId) {
       handleConnectWallet();
-      notify("Please connect your NEAR Testnet wallet first", "info");
+      notify("Connect your NEAR Testnet wallet first", "info");
       return;
     }
     const currentBal = BigInt(userBalance || "0");
@@ -422,13 +515,12 @@ export default function ZiliumDashboard() {
     const rawUnits = (zlmUnits * BigInt(1_000_000)).toString();
 
     if (zlmUnits <= BigInt(0)) {
-      notify("Please enter an amount greater than 0 ZLM", "error");
+      notify("Enter an amount greater than 0 ZLM", "error");
       return;
     }
-
     if (BigInt(rawUnits) > currentBal) {
       const avail = (Number(currentBal) / 1_000_000).toFixed(2);
-      notify(`Insufficient balance. You have ${avail} ZLM available to burn.`, "error");
+      notify(`Insufficient balance (${avail} ZLM available).`, "error");
       return;
     }
 
@@ -437,7 +529,8 @@ export default function ZiliumDashboard() {
       if (mode === "LIVE_TESTNET" && walletAccountId) {
         const hash = await callContractMethod("redeem_floor_backing", { amount: rawUnits });
         setTxHash(hash);
-        notify("Burned ZLM and redeemed proportional NEAR backing", "success", hash);
+        setLastTxTimestampMs(Date.now());
+        notify("Burned ZLM & redeemed proportional NEAR from vault", "success", hash);
         await syncState();
         setTimeout(syncState, 2000);
       } else {
@@ -456,64 +549,121 @@ export default function ZiliumDashboard() {
     }
   };
 
-  const formatZlm = (raw: string) =>
-    (Number(raw) / 1_000_000).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const handleProbeX402 = async () => {
+    try {
+      const r = await fetch("/api/x402-inference");
+      const d = await r.json();
+      setX402ProbeResult({ status: r.status, ...d });
+      notify(
+        `HTTP ${r.status} Challenge | Scheme: ${d.accepts?.[0]?.scheme} | TEE Worker: ${
+          d.accepts?.[0]?.teeWorkerAttestation?.worker_id || "verified"
+        }`,
+        "info"
+      );
+    } catch (e) {
+      notify(String(e), "error");
+    }
+  };
 
-  const formatNear = (yocto: string) =>
-    (Number(yocto) / 1e24).toFixed(4);
+  const formatZlm = (raw: string) =>
+    (Number(raw) / 1_000_000).toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+
+  const formatNear = (yocto: string) => (Number(yocto) / 1e24).toFixed(4);
 
   const floorPriceNearPerZlm = useMemo(() => {
-    const s = BigInt(telemetry.current_supply || "1");
+    if (telemetry.floor_price_yocto_per_zlm && BigInt(telemetry.floor_price_yocto_per_zlm) > BigInt(0)) {
+      return (Number(telemetry.floor_price_yocto_per_zlm) / 1e24).toFixed(8);
+    }
+    const s = BigInt(telemetry.circulating_backed_supply || telemetry.current_supply || "1");
     const v = BigInt(telemetry.near_vault_backing || "0");
     if (s <= BigInt(0)) return "0.00000000";
     const yoctoPerZlm = (v * BigInt(1_000_000)) / s;
     return (Number(yoctoPerZlm) / 1e24).toFixed(8);
   }, [telemetry]);
 
-  const agentCirculation = useMemo(() => {
-    const current = BigInt(telemetry.current_supply || "0");
-    const treasury = BigInt(treasuryBalance || "0");
-    const diff = current > treasury ? current - treasury : BigInt(0);
-    return diff.toString();
-  }, [telemetry.current_supply, treasuryBalance]);
+  const backedCirculatingRaw = telemetry.circulating_backed_supply || telemetry.current_supply;
+
+  const LIVE_V2_LEDGER = [
+    {
+      action: "DEPLOY_GENESIS_VAULT",
+      size: "0.50 NEAR Seeded",
+      impact: "5,000 ZLM Backed",
+      privacy: "Poseidon Tree Init",
+      tx: "G8LEWHAz2g7ENSv745wDMRshgAiNa4AUAtV8k4G3EydM",
+    },
+    {
+      action: "EXTRACT_BACKED_ZLM",
+      size: "497.50 ZLM Issued",
+      impact: "+0.0500 NEAR Vault",
+      privacy: "Floor Ratchet +0.5%",
+      tx: "C5UTz82AXzAYFREmMj53x3VCu9ozzwxJpgo45mSuJRiB",
+    },
+    {
+      action: "DEPOSIT_ZK_SHIELD",
+      size: "10.00 ZLM (Tier 1)",
+      impact: "-0.10 ZLM Burned (1%)",
+      privacy: "Poseidon Leaf #1",
+      tx: "EXBVx1w2bDr92WgbzDHjTuhgdDiUonjzzfrWRQ7yTzHS",
+    },
+    {
+      action: "SETTLE_ZK_SNARK",
+      size: "10.00 ZLM Payout",
+      impact: "alt_bn128 Verified",
+      privacy: "0% Commitment Link",
+      tx: "9uBaiQ3sYmGxMRPToM6GvXMFBTxxoLLN7eABceZ6Gpb2",
+    },
+    {
+      action: "REGISTER_TEE_WORKER",
+      size: "Shade-TEE Oracle",
+      impact: "ed25519_verify Bound",
+      privacy: "dstack TDX Quote",
+      tx: "CFiyikUeqrEUtNun9TNRGjL8u9NMkGL7nPB5xUQej5rT",
+    },
+  ];
 
   return (
-    <div className="min-h-screen bg-[#06080D] text-slate-100 font-mono p-4 md:p-8 antialiased selection:bg-emerald-500 selection:text-black">
-      {/* NOTIFICATION TOAST */}
+    <div className="min-h-screen bg-[#06080D] text-[#F2F4F8] selection:bg-[#10B981] selection:text-black">
+      {/* TOAST NOTIFICATION */}
       {toastMessage && (
         <aside
           role="status"
           aria-live="polite"
-          className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-lg shadow-2xl flex items-start gap-3 text-xs border backdrop-blur-md transition-all max-w-md ${toastMessage.type === "error"
-              ? "bg-rose-950/90 border-rose-500 text-rose-200"
+          className={`fixed top-5 right-5 z-50 px-4 py-3.5 flex items-start gap-3 text-xs border backdrop-blur-md max-w-md shadow-2xl ${
+            toastMessage.type === "error"
+              ? "bg-[#140709]/95 border-[#EF4444] text-red-100"
               : toastMessage.type === "info"
-                ? "bg-slate-900/90 border-slate-700 text-slate-200"
-                : "bg-emerald-950/90 border-emerald-500 text-emerald-200"
-            }`}
+                ? "bg-[#0B0F17]/95 border-white/20 text-slate-100"
+                : "bg-[#061510]/95 border-[#10B981] text-emerald-100"
+          }`}
         >
-          <Zap className="w-4 h-4 flex-shrink-0 text-emerald-400 mt-0.5" />
+          <span
+            className={`w-2 h-2 mt-1 flex-shrink-0 ${
+              toastMessage.type === "error"
+                ? "bg-[#EF4444]"
+                : toastMessage.type === "info"
+                  ? "bg-[#3B82F6]"
+                  : "bg-[#10B981]"
+            }`}
+          />
           <div className="flex flex-col gap-1 flex-1 min-w-0">
-            <span className="font-medium">{toastMessage.text}</span>
+            <span className="font-medium leading-relaxed">{toastMessage.text}</span>
             {toastMessage.txHash && toastMessage.txHash !== "verified" && (
               <a
                 href={`https://testnet.nearblocks.io/txns/${toastMessage.txHash}`}
                 target="_blank"
                 rel="noreferrer"
-                className="text-cyan-400 hover:text-cyan-300 underline font-semibold inline-flex items-center gap-1 text-[11px] mt-0.5"
+                className="font-mono text-[11px] text-[#10B981] hover:underline inline-flex items-center gap-1 mt-0.5"
               >
-                View on NearBlocks <ExternalLink className="w-3 h-3" />
+                NearBlocks: {toastMessage.txHash.slice(0, 14)}... <ArrowUpRight className="w-3 h-3" />
               </a>
             )}
           </div>
           <button
-            onClick={() => {
-              if (toastTimerRef.current) {
-                clearTimeout(toastTimerRef.current);
-                toastTimerRef.current = null;
-              }
-              setToastMessage(null);
-            }}
-            className="ml-2 text-slate-400 hover:text-white transition p-1"
+            onClick={() => setToastMessage(null)}
+            className="text-slate-400 hover:text-white transition p-0.5"
             aria-label="Dismiss notification"
           >
             <X className="w-3.5 h-3.5" />
@@ -521,1446 +671,1031 @@ export default function ZiliumDashboard() {
         </aside>
       )}
 
-      {/* INSTITUTIONAL HEADER BAR */}
-      <header className="max-w-7xl mx-auto border border-white/[0.08] bg-[#0A0D14] p-4 rounded-xl mb-6 flex flex-wrap justify-between items-center gap-4 shadow-xl">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 bg-emerald-500/10 border border-emerald-500/30 rounded-lg">
-            <Shield className="w-6 h-6 text-emerald-400" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-wider text-white">ZILIUM PROTOCOL</h1>
-              <span className="text-[10px] text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/60 font-semibold tracking-wide">
-                $ZLM NEP-141 + ZK
-              </span>
+      {/* TOP ARCHITECTURAL BAR */}
+      <div className="border-b border-white/[0.08] bg-[#06080D]">
+        <div className="max-w-7xl mx-auto px-5 md:px-10 h-14 flex items-center justify-between gap-4 text-xs">
+          <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2 font-bold tracking-tight text-sm text-white">
+              <span className="inline-block w-2.5 h-2.5 bg-[#10B981]" />
+              <span>ZILIUM</span>
+              <span className="text-white/30 font-normal">/</span>
+              <span className="font-mono text-[11px] text-white/60 font-normal">$ZLM V2</span>
             </div>
-            <p className="text-xs text-slate-400">
-              Deterministic Zero-Knowledge Privacy & Autonomous A2A Intent Settlement on NEAR
-            </p>
-          </div>
-        </div>
-
-        {/* ENVIRONMENT & WALLET CONTROLS */}
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="flex items-center bg-[#06080D] p-1 rounded-lg border border-white/[0.08] text-xs">
-            <button
-              onClick={() => {
-                setMode("LIVE_TESTNET");
-                setActiveNote(null);
-                notify("Switched to Live NEAR Testnet", "info");
-              }}
-              className={`px-3 py-1.5 rounded-md transition ${mode === "LIVE_TESTNET"
-                  ? "bg-cyan-500 text-black font-bold shadow-md shadow-cyan-500/20"
-                  : "text-slate-400 hover:text-white"
-                }`}
-            >
-              NEAR Testnet
-            </button>
-            <button
-              onClick={() => {
-                setMode("SIMULATION");
-                setActiveNote(null);
-                notify("Switched to Local Sandbox", "info");
-              }}
-              className={`px-3 py-1.5 rounded-md transition ${mode === "SIMULATION"
-                  ? "bg-emerald-500 text-black font-bold shadow-md shadow-emerald-500/20"
-                  : "text-slate-400 hover:text-white"
-                }`}
-            >
-              Local Sandbox
-            </button>
+            <span className="hidden md:inline-flex items-center gap-1.5 font-mono text-[11px] text-white/50 border-l border-white/[0.08] pl-4">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+              {CONTRACT_ID}
+            </span>
           </div>
 
-          {walletAccountId ? (
-            <div className="flex items-center gap-2 bg-[#06080D] border border-emerald-500/40 rounded-lg px-3 py-1.5 text-xs">
-              <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="text-emerald-300 font-bold truncate max-w-[150px]">{walletAccountId}</span>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center border border-white/[0.1] bg-[#0A0D14] text-[11px]">
               <button
-                onClick={handleSignOut}
-                className="text-slate-400 hover:text-rose-400 transition ml-1 p-0.5 rounded"
-                aria-label="Disconnect NEAR Wallet"
-                title="Disconnect"
+                onClick={() => {
+                  setMode("LIVE_TESTNET");
+                  setActiveNote(null);
+                  notify("Connected to Live NEAR Testnet RPC", "info");
+                }}
+                className={`px-3 py-1.5 font-medium transition ${
+                  mode === "LIVE_TESTNET"
+                    ? "bg-white text-black font-semibold"
+                    : "text-white/50 hover:text-white"
+                }`}
               >
-                <LogOut className="w-3.5 h-3.5" />
+                NEAR Testnet
+              </button>
+              <button
+                onClick={() => {
+                  setMode("SIMULATION");
+                  setActiveNote(null);
+                  notify("Switched to Offline Deterministic Sandbox", "info");
+                }}
+                className={`px-3 py-1.5 font-medium transition ${
+                  mode === "SIMULATION"
+                    ? "bg-white text-black font-semibold"
+                    : "text-white/50 hover:text-white"
+                }`}
+              >
+                Sandbox
               </button>
             </div>
-          ) : (
-            <button
-              onClick={handleConnectWallet}
-              className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs rounded-lg transition flex items-center gap-2 shadow-md shadow-emerald-500/20"
-            >
-              <Wallet className="w-3.5 h-3.5" /> Connect Wallet
-            </button>
-          )}
+
+            {walletAccountId ? (
+              <div className="flex items-center gap-2 border border-[#10B981]/50 bg-[#071510] px-3 py-1.5 text-xs font-mono">
+                <span className="w-1.5 h-1.5 bg-[#10B981]" />
+                <span className="text-emerald-200 truncate max-w-[140px]">{walletAccountId}</span>
+                <button
+                  onClick={handleSignOut}
+                  className="text-white/50 hover:text-[#EF4444] transition ml-1"
+                  aria-label="Disconnect NEAR Wallet"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={handleConnectWallet}
+                className="px-3.5 py-1.5 bg-[#10B981] hover:bg-emerald-400 text-black font-semibold text-xs transition flex items-center gap-2"
+              >
+                <Wallet className="w-3.5 h-3.5" /> Connect NEAR
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* EDITORIAL SWISS HERO HEADER */}
+      <header className="border-b border-white/[0.08] swiss-grid-bg">
+        <div className="max-w-7xl mx-auto px-5 md:px-10 py-10 md:py-12">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-end">
+            <div className="lg:col-span-8 space-y-4">
+              <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.18em] text-white/55">
+                <span className="inline-block w-2 h-2 bg-[#2563EB]" />
+                NEAR LAYER 1 &bull; GROTH16 BN254 &bull; SHADE-TEE ORACLE
+              </div>
+              <h1 className="text-4xl md:text-5xl font-bold tracking-[-0.035em] text-white leading-[1.04]">
+                PRIVACY FOR AI PAYMENTS<span className="text-[#10B981]">.</span>
+              </h1>
+              <p className="text-base md:text-lg text-white/70 max-w-2xl font-normal leading-relaxed">
+                Pay any AI agent on NEAR without revealing who paid — settled via Depth-16 Poseidon
+                Merkle ZK-SNARKs, verified by a Shade-TEE oracle, and backed by an honest rising NEAR floor.
+              </p>
+            </div>
+
+            <div className="lg:col-span-4 flex flex-col items-start lg:items-end justify-end gap-2.5">
+              <button
+                onClick={() => copyToClipboard(rpcVerifyCurl, "hero-curl")}
+                className="w-full lg:w-auto px-4 py-2.5 bg-[#0A0D14] hover:bg-white/[0.05] border border-white/[0.12] text-xs font-mono text-white/85 flex items-center justify-between gap-3 transition"
+              >
+                <span>
+                  {copiedField === "hero-curl"
+                    ? "Copied JSON-RPC curl!"
+                    : "Copy 1-Click RPC Verification curl"}
+                </span>
+                {copiedField === "hero-curl" ? (
+                  <Check className="w-3.5 h-3.5 text-[#10B981]" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-white/50" />
+                )}
+              </button>
+              <a
+                href={`https://testnet.nearblocks.io/address/${CONTRACT_ID}`}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs font-mono text-white/55 hover:text-[#10B981] inline-flex items-center gap-1 transition"
+              >
+                Inspect Live Contract on NearBlocks <ArrowUpRight className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          </div>
+
+          {/* ARCHITECTURAL 4-METRIC HAIRLINE STRIP */}
+          <div className="mt-9 grid grid-cols-2 lg:grid-cols-4 border border-white/[0.08] bg-[#080B11] divide-y lg:divide-y-0 divide-x divide-white/[0.08]">
+            <div className="p-5">
+              <span className="text-[11px] uppercase tracking-[0.12em] text-white/45 block mb-2">
+                Backed Circulation
+              </span>
+              <div className="font-mono text-xl md:text-2xl font-semibold text-white tracking-tight">
+                {formatZlm(backedCirculatingRaw)}{" "}
+                <span className="text-xs text-white/40 font-normal">ZLM</span>
+              </div>
+              <span className="font-mono text-[11px] text-white/45 block mt-1.5">
+                21M Hard Cap ({formatZlm(telemetry.current_supply)} total)
+              </span>
+            </div>
+
+            <div className="p-5">
+              <span className="text-[11px] uppercase tracking-[0.12em] text-white/45 block mb-2">
+                Honest Floor Price
+              </span>
+              <div className="font-mono text-xl md:text-2xl font-semibold text-[#10B981] tracking-tight">
+                {floorPriceNearPerZlm}{" "}
+                <span className="text-xs text-[#10B981]/70 font-normal">NEAR</span>
+              </div>
+              <span className="font-mono text-[11px] text-white/45 block mt-1.5">
+                Vault: {formatNear(telemetry.near_vault_backing)} NEAR locked
+              </span>
+            </div>
+
+            <div className="p-5">
+              <span className="text-[11px] uppercase tracking-[0.12em] text-white/45 block mb-2">
+                Cumulative Deflation
+              </span>
+              <div className="font-mono text-xl md:text-2xl font-semibold text-white tracking-tight">
+                -{formatZlm(telemetry.total_burned)}{" "}
+                <span className="text-xs text-white/40 font-normal">ZLM</span>
+              </div>
+              <span className="font-mono text-[11px] text-white/45 block mt-1.5">
+                Exact 1.00% ft_burn per shield
+              </span>
+            </div>
+
+            <div className="p-5">
+              <span className="text-[11px] uppercase tracking-[0.12em] text-white/45 block mb-2">
+                Merkle Pool + TEE
+              </span>
+              <div className="font-mono text-xl md:text-2xl font-semibold text-white tracking-tight">
+                {telemetry.active_zk_notes}{" "}
+                <span className="text-xs text-white/40 font-normal">UNSPENT</span>
+              </div>
+              <span className="font-mono text-[11px] text-[#10B981] block mt-1.5">
+                {teeWorker ? "■ Shade-TEE Attested On-Chain" : "■ Groth16 BN254 Active"}
+              </span>
+            </div>
+          </div>
         </div>
       </header>
 
-      {/* CORE STATS BAR (ALWAYS VISIBLE, CLEAN METRICS) */}
-      <section className="max-w-7xl mx-auto grid grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
-        <div className="bg-[#0A0D14] border border-white/[0.08] p-4 rounded-xl">
-          <span className="text-[10px] text-slate-400 tracking-wider uppercase block mb-1">
-            Circulating Supply
-          </span>
-          <div className="text-xl font-bold text-white tracking-tight">
-            {formatZlm(telemetry.current_supply)} <span className="text-xs text-slate-500 font-normal">ZLM</span>
-          </div>
-          <span className="text-[11px] text-emerald-400/90 font-medium block mt-1">
-            Strict 21M Cap (-{formatZlm(telemetry.total_burned)} Burned)
-          </span>
+      {/* SWISS EDITORIAL NAVIGATION */}
+      <nav
+        aria-label="Protocol Sections"
+        className="border-b border-white/[0.08] bg-[#06080D] sticky top-0 z-30 backdrop-blur-md"
+      >
+        <div className="max-w-7xl mx-auto px-5 md:px-10 flex overflow-x-auto">
+          {[
+            { id: "TERMINAL", num: "01", label: "Dark Pool Execution" },
+            { id: "ATTACK_SIM", num: "02", label: "x402 vs Zilium (MEV + TEE)" },
+            { id: "TELEMETRY", num: "03", label: "Merkle DAG & Shade-TEE" },
+            { id: "STATS", num: "04", label: "Floor Thesis & L1 Ledger" },
+          ].map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id as ActiveTab)}
+                className={`px-5 py-4 text-xs font-semibold tracking-wide whitespace-nowrap border-b-2 transition flex items-center gap-2.5 ${
+                  active
+                    ? "border-[#10B981] text-white bg-white/[0.02]"
+                    : "border-transparent text-white/45 hover:text-white/80"
+                }`}
+              >
+                <span className="font-mono text-[10px] text-white/35">{tab.num}</span>
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </div>
-
-        <div className="bg-[#0A0D14] border border-rose-950/40 p-4 rounded-xl">
-          <span className="text-[10px] text-rose-400 tracking-wider uppercase mb-1 flex items-center gap-1.5">
-            <Flame className="w-3 h-3 text-rose-400" /> Permanently Burned
-          </span>
-          <div className="text-xl font-bold text-rose-400 tracking-tight">
-            {formatZlm(telemetry.total_burned)} <span className="text-xs text-rose-600 font-normal">ZLM</span>
-          </div>
-          <span className="text-[11px] text-rose-500/70 block mt-1">10 ZLM destroyed per shield</span>
-        </div>
-
-        <div className="bg-[#0A0D14] border border-emerald-950/40 p-4 rounded-xl">
-          <span className="text-[10px] text-emerald-400 tracking-wider uppercase mb-1 flex items-center gap-1.5">
-            <TrendingUp className="w-3 h-3 text-emerald-400" /> Floor Backing Vault
-          </span>
-          <div className="text-xl font-bold text-emerald-400 tracking-tight">
-            {formatNear(telemetry.near_vault_backing)} <span className="text-xs text-emerald-600 font-normal">NEAR</span>
-          </div>
-          <span className="text-[11px] text-emerald-400/80 block mt-1 font-mono">
-            Floor: {floorPriceNearPerZlm} NEAR/ZLM
-          </span>
-        </div>
-
-        <div className="bg-[#0A0D14] border border-cyan-950/40 p-4 rounded-xl">
-          <span className="text-[10px] text-cyan-400 tracking-wider uppercase mb-1 flex items-center gap-1.5">
-            <Lock className="w-3 h-3 text-cyan-400" /> Active ZK Notes
-          </span>
-          <div className="text-xl font-bold text-cyan-400 tracking-tight">
-            {telemetry.active_zk_notes} <span className="text-xs text-cyan-600 font-normal">NOTES</span>
-          </div>
-          <span className="text-[11px] text-cyan-500/70 block mt-1">Unlinked settlement ready</span>
-        </div>
-      </section>
-
-      {/* MODERN TAB NAVIGATION (CLEAN, UNSATURATED UX) */}
-      <nav aria-label="Dashboard Views" className="max-w-7xl mx-auto flex flex-wrap items-center gap-2 mb-6 border-b border-white/[0.08] pb-3">
-        <button
-          onClick={() => setActiveTab("TERMINAL")}
-          className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 ${activeTab === "TERMINAL"
-              ? "bg-emerald-500/10 text-emerald-300 border border-emerald-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
-            }`}
-        >
-          <Layers className="w-4 h-4 text-emerald-400" />
-          Dark Pool Terminal
-        </button>
-
-        <button
-          onClick={() => setActiveTab("ATTACK_SIM")}
-          className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 ${activeTab === "ATTACK_SIM"
-              ? "bg-rose-500/10 text-rose-300 border border-rose-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
-            }`}
-        >
-          <Swords className="w-4 h-4 text-rose-400" />
-          Attack Battle (x402 vs Zilium)
-        </button>
-
-        <button
-          onClick={() => setActiveTab("TELEMETRY")}
-          className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 ${activeTab === "TELEMETRY"
-              ? "bg-cyan-500/10 text-cyan-300 border border-cyan-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
-            }`}
-        >
-          <Cpu className="w-4 h-4 text-cyan-400" />
-          Telemetry & Topology DAG
-        </button>
-
-        <button
-          onClick={() => setActiveTab("STATS")}
-          className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 ${activeTab === "STATS"
-              ? "bg-amber-500/10 text-amber-300 border border-amber-500/40 shadow-sm"
-              : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
-            }`}
-        >
-          <TrendingUp className="w-4 h-4 text-amber-400" />
-          Stats (ZLM Analytics)
-          <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/30 font-semibold uppercase">
-            New
-          </span>
-        </button>
       </nav>
 
-      {/* TAB 1: DARK POOL TERMINAL (PRIMARY USER/JUDGE INTERACTIVE MVP) */}
-      {activeTab === "TERMINAL" && (
-        <main className="max-w-7xl mx-auto space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* STEP 00: FAUCET */}
-            <div className="bg-[#0A0D14] border border-white/[0.08] p-5 rounded-xl flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Step 01 // Reserve</span>
-                  <span className="text-[10px] bg-white/[0.04] px-2 py-0.5 rounded text-slate-400">faucet_claim()</span>
+      {/* MAIN WORKSPACE */}
+      <div className="max-w-7xl mx-auto px-5 md:px-10 py-10">
+        {/* TAB 01: DARK POOL EXECUTION */}
+        {activeTab === "TERMINAL" && (
+          <main className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 border border-white/[0.08] bg-[#080B11] divide-y lg:divide-y-0 md:divide-x divide-white/[0.08]">
+              {/* STEP 01 */}
+              <div className="p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <span className="font-mono text-[11px] text-white/40">01 / ACQUIRE</span>
+                    <span className="font-mono text-[10px] text-white/50 border border-white/[0.08] px-2 py-0.5">
+                      extract_zlm()
+                    </span>
+                  </div>
+                  <h2 className="text-base font-bold text-white tracking-tight mb-2">
+                    Backed ZLM Reserve
+                  </h2>
+                  <p className="text-xs text-white/60 leading-relaxed mb-5">
+                    Claim a one-time 200 ZLM pre-backed judge allocation or issue ZLM dynamically
+                    at &ge; current NEAR floor.
+                  </p>
+                  <div className="border border-white/[0.08] bg-[#06080D] p-3.5 mb-5">
+                    <span className="text-[10px] uppercase tracking-wider text-white/40 block mb-1">
+                      Connected Balance
+                    </span>
+                    <span className="font-mono text-lg font-semibold text-white">
+                      {formatZlm(userBalance)} <span className="text-xs text-white/40">ZLM</span>
+                    </span>
+                  </div>
                 </div>
-                <h3 className="text-sm font-bold text-white mb-1">Claim Genesis Balance</h3>
-                <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-                  Transfers 2,000 ZLM from the fixed genesis reserve to your connected NEAR wallet.
-                </p>
-                <div className="bg-[#06080D] p-3 rounded-lg border border-white/[0.06] text-xs mb-4">
-                  <span className="text-slate-500 block text-[10px] uppercase mb-1">Your Wallet Balance:</span>
-                  <span className="text-amber-400 font-bold text-base">{formatZlm(userBalance)} ZLM</span>
-                </div>
-              </div>
-              <button
-                onClick={handleFaucet}
-                disabled={loading}
-                className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black font-bold text-xs rounded-lg transition flex items-center justify-center gap-2"
-              >
-                <Coins className="w-4 h-4" />
-                {loading ? "Claiming..." : "Claim 1,000 ZLM (Unlimited)"}
-              </button>
-            </div>
-
-            {/* STEP 01: SHIELD & BURN */}
-            <div className="bg-[#0A0D14] border border-white/[0.08] p-5 rounded-xl flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wider">Step 02 // Shield</span>
-                  <span className="text-[10px] bg-white/[0.04] px-2 py-0.5 rounded text-cyan-400 font-mono">intents.near</span>
-                </div>
-                <h3 className="text-sm font-bold text-white mb-1">Select Note Tier & Burn</h3>
-                <p className="text-xs text-slate-400 mb-3 leading-relaxed">
-                  Lock ZLM note, burn 1% permanently, and deposit NEAR into backing vault.
-                </p>
-
-                {/* TIER PICKER BUTTONS */}
-                <div className="grid grid-cols-3 gap-1.5 bg-[#06080D] p-1 rounded-lg border border-white/[0.08] mb-3 text-[10px]">
+                <div className="space-y-2">
                   <button
-                    type="button"
-                    onClick={() => setSelectedTier(1)}
-                    className={`py-1.5 rounded font-bold transition ${selectedTier === 1 ? "bg-emerald-500 text-black shadow" : "text-slate-400 hover:text-white"}`}
+                    onClick={handleFaucet}
+                    disabled={loading}
+                    className="w-full py-2.5 bg-white hover:bg-slate-200 disabled:opacity-40 text-black font-semibold text-xs transition"
                   >
-                    10 ZLM
+                    {loading ? "Processing..." : "Claim 200 ZLM (1x Backed)"}
                   </button>
                   <button
-                    type="button"
-                    onClick={() => setSelectedTier(2)}
-                    className={`py-1.5 rounded font-bold transition ${selectedTier === 2 ? "bg-emerald-500 text-black shadow" : "text-slate-400 hover:text-white"}`}
+                    onClick={handleExtractZlm}
+                    disabled={loading}
+                    className="w-full py-2.5 bg-transparent hover:bg-white/[0.05] border border-white/[0.15] disabled:opacity-40 text-white font-medium text-xs transition"
                   >
-                    100 ZLM
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedTier(3)}
-                    className={`py-1.5 rounded font-bold transition ${selectedTier === 3 ? "bg-emerald-500 text-black shadow" : "text-slate-400 hover:text-white"}`}
-                  >
-                    1,000 ZLM
+                    Extract ZLM (+0.05 NEAR)
                   </button>
                 </div>
-
-                <div className="bg-[#06080D] p-3 rounded-lg border border-white/[0.06] text-xs space-y-1.5 mb-4">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Shield Note:</span>
-                    <span className="text-white font-bold">{TIER_DETAILS[selectedTier].note}.00 ZLM</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-rose-400">Burn (1%):</span>
-                    <span className="text-rose-400 font-bold">-{TIER_DETAILS[selectedTier].burn} ZLM</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-cyan-400">NEAR Backing:</span>
-                    <span className="text-cyan-400 font-bold">+{TIER_DETAILS[selectedTier].near} NEAR</span>
-                  </div>
-                  <div className="flex justify-between border-t border-white/[0.06] pt-1.5">
-                    <span className="text-slate-500 text-[10px]">Total Required:</span>
-                    <span className="text-emerald-300 font-bold text-[10px]">{TIER_DETAILS[selectedTier].totalZlm} ZLM</span>
-                  </div>
-                </div>
               </div>
-              <button
-                onClick={handleShieldDeposit}
-                disabled={loading}
-                className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black font-bold text-xs rounded-lg transition flex items-center justify-center gap-2"
-              >
-                <Lock className="w-4 h-4" />
-                {loading ? "Signing..." : `Deposit ${TIER_DETAILS[selectedTier].note} ZLM`}
-              </button>
-            </div>
 
-            {/* STEP 02: UNLINKED SETTLEMENT */}
-            <div className="bg-[#0A0D14] border border-white/[0.08] p-5 rounded-xl flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-[10px] font-bold text-cyan-400 uppercase tracking-wider">Step 03 // Settle</span>
-                  <span className="text-[10px] bg-white/[0.04] px-2 py-0.5 rounded text-slate-400">settle_zk_intent()</span>
-                </div>
-                <h3 className="text-sm font-bold text-white mb-1">Unlinked Settlement</h3>
-                {activeNote ? (
-                  <div className="bg-[#06080D] p-2.5 rounded-lg border border-emerald-900/50 text-xs space-y-1.5 mb-3 break-all">
-                    <div className="flex justify-between items-center text-emerald-400 font-semibold">
-                      <span className="truncate">Commitment: {activeNote.commitmentHex.slice(0, 12)}...</span>
-                      <button
-                        onClick={() => copyToClipboard(activeNote.commitmentHex, "comm")}
-                        aria-label="Copy commitment hex"
-                        className="p-1 hover:text-white"
-                      >
-                        {copiedField === "comm" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                      </button>
-                    </div>
-                    <div className="flex justify-between items-center text-slate-400">
-                      <span className="truncate">Nullifier: {activeNote.nullifierHex.slice(0, 12)}...</span>
-                      <button
-                        onClick={() => copyToClipboard(activeNote.nullifierHex, "null")}
-                        aria-label="Copy nullifier hex"
-                        className="p-1 hover:text-white"
-                      >
-                        {copiedField === "null" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                      </button>
-                    </div>
+              {/* STEP 02 */}
+              <div className="p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <span className="font-mono text-[11px] text-white/40">02 / SHIELD</span>
+                    <span className="font-mono text-[10px] text-[#10B981] border border-[#10B981]/30 px-2 py-0.5">
+                      Poseidon(3)
+                    </span>
                   </div>
-                ) : (
-                  <div className="bg-[#06080D] p-3 rounded-lg border border-white/[0.06] text-xs text-slate-500 mb-3 text-center">
-                    Execute Step 02 to generate a ZK note ticket.
-                  </div>
-                )}
-                <div className="mb-4">
-                  <label htmlFor="recipient-agent-input" className="block text-[10px] text-slate-400 uppercase mb-1">
-                    Recipient Account ID (Any NEAR Wallet):
-                  </label>
-                  <input
-                    id="recipient-agent-input"
-                    type="text"
-                    value={recipientAgent}
-                    onChange={(e) => setRecipientAgent(e.target.value)}
-                    placeholder="e.g. zilium-agent-b.testnet"
-                    className="w-full bg-[#06080D] border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-xs text-white focus-visible:outline-none focus-visible:border-cyan-400 font-mono"
-                  />
-                  <span className="text-[10px] text-slate-500 mt-1 block">
-                    Funds will be unlinked and credited directly to this account.
-                  </span>
-                </div>
-              </div>
-              <button
-                onClick={handleSettleZkIntent}
-                disabled={!activeNote || loading}
-                className="w-full py-2.5 bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-800 disabled:text-slate-600 text-black font-bold text-xs rounded-lg transition flex items-center justify-center gap-2"
-              >
-                <ArrowRight className="w-4 h-4" />
-                Unlinked Settle
-              </button>
-            </div>
+                  <h2 className="text-base font-bold text-white tracking-tight mb-2">
+                    Insert Merkle Leaf
+                  </h2>
+                  <p className="text-xs text-white/60 leading-relaxed mb-4">
+                    Binds denomination inside a Poseidon BN254 leaf, burns 1% permanently, and adds
+                    NEAR to the floor vault.
+                  </p>
 
-            {/* STEP 03: FLOOR REDEEM */}
-            <div className="bg-[#0A0D14] border border-white/[0.08] p-5 rounded-xl flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-[10px] font-bold text-rose-400 uppercase tracking-wider">Step 04 // Redeem</span>
-                  <span className="text-[10px] bg-white/[0.04] px-2 py-0.5 rounded text-slate-400">redeem_floor_backing()</span>
-                </div>
-                <h3 className="text-sm font-bold text-white mb-1">Floor Price Arbitrage</h3>
-                <p className="text-xs text-slate-400 mb-3 leading-relaxed">
-                  Burn ZLM at any time to redeem your mathematically guaranteed share of NEAR reserves.
-                </p>
-                <div className="space-y-2 mb-4">
-                  <div>
-                    <label htmlFor="redeem-amount-input" className="block text-[10px] text-slate-400 uppercase mb-1">
-                      Amount to Burn (ZLM):
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="redeem-amount-input"
-                        type="number"
-                        value={redeemAmountZlm}
-                        onChange={(e) => setRedeemAmountZlm(e.target.value)}
-                        placeholder="ZLM to burn"
-                        className="w-full bg-[#06080D] border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-xs text-white focus-visible:outline-none focus-visible:border-rose-400"
-                      />
+                  <div className="grid grid-cols-3 border border-white/[0.1] bg-[#06080D] mb-4 font-mono text-[11px]">
+                    {([1, 2, 3] as const).map((t) => (
                       <button
+                        key={t}
                         type="button"
-                        onClick={() => setRedeemAmountZlm(Math.floor(Number(userBalance) / 1_000_000).toString())}
-                        className="px-2 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] text-rose-300 font-bold text-[10px] rounded border border-white/[0.1] transition"
-                        title="Use maximum available balance"
+                        onClick={() => setSelectedTier(t)}
+                        className={`py-2 font-semibold transition ${
+                          selectedTier === t
+                            ? "bg-[#10B981] text-black"
+                            : "text-white/50 hover:text-white"
+                        }`}
                       >
-                        MAX
+                        {TIER_DETAILS[t].note} ZLM
                       </button>
-                      <span className="text-xs text-slate-400">ZLM</span>
+                    ))}
+                  </div>
+
+                  <div className="border border-white/[0.08] bg-[#06080D] p-3.5 text-xs space-y-1.5 mb-5 font-mono">
+                    <div className="flex justify-between">
+                      <span className="text-white/45">Shielded Principal</span>
+                      <span className="text-white">{TIER_DETAILS[selectedTier].note}.00 ZLM</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-white/45">1% Supply Burn</span>
+                      <span className="text-[#EF4444]">-{TIER_DETAILS[selectedTier].burn} ZLM</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-white/45">Vault Inflow</span>
+                      <span className="text-[#10B981]">+{TIER_DETAILS[selectedTier].near} NEAR</span>
                     </div>
                   </div>
-                  <div className="flex justify-between items-center text-[10px] text-slate-500 mt-1">
-                    <span>Available: {formatZlm(userBalance)} ZLM</span>
-                    <span>Value: ~{(parseFloat(redeemAmountZlm || "0") * parseFloat(floorPriceNearPerZlm)).toFixed(6)} NEAR</span>
-                  </div>
-                </div>
-              </div>
-              <button
-                onClick={handleRedeemFloor}
-                disabled={loading}
-                className="w-full py-2.5 bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-black font-bold text-xs rounded-lg transition flex items-center justify-center gap-2"
-              >
-                <Flame className="w-4 h-4" />
-                Burn for NEAR
-              </button>
-            </div>
-          </div>
-
-          {/* ACTIVE TESTNET TRANSACTION STATUS STRIP */}
-          {txHash && (
-            <div className="bg-[#0A0D14] border border-emerald-500/30 p-3.5 rounded-xl flex flex-wrap justify-between items-center gap-3 text-xs">
-              <div className="flex items-center gap-2 text-emerald-400">
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Last Transaction Confirmed on NEAR Layer 1</span>
-              </div>
-              <a
-                href={`https://testnet.nearblocks.io/txns/${txHash}`}
-                target="_blank"
-                rel="noreferrer"
-                className="text-cyan-400 hover:underline flex items-center gap-1 font-semibold"
-              >
-                View on NearBlocks <ExternalLink className="w-3 h-3" />
-              </a>
-            </div>
-          )}
-        </main>
-      )}
-
-      {/* TAB 2: ATTACK SIMULATION (x402 vs ZILIUM ZK) */}
-      {activeTab === "ATTACK_SIM" && (
-        <section className="max-w-7xl mx-auto border border-white/[0.08] bg-[#0A0D14] p-6 rounded-xl shadow-2xl">
-          <div className="flex flex-wrap justify-between items-center mb-6 pb-4 border-b border-white/[0.08] gap-3">
-            <div>
-              <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                <Swords className="w-4 h-4 text-rose-400" />
-                Parallel A2A Attack Simulation: Public Chain x402 vs Zilium ZK (NEAR)
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Benchmarking Agent Alpha (Quant Fund) paying Agent Beta across Public Chains (EVM / Solana / Base) vs Zilium Dark Pool on NEAR
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <span className={`text-xs px-3 py-1 rounded-md font-bold uppercase border ${attackStep === "TRANSMITTING"
-                  ? "bg-amber-950/80 border-amber-600 text-amber-300"
-                  : attackStep === "INTERCEPTED"
-                    ? "bg-rose-950/80 border-rose-600 text-rose-300"
-                    : attackStep === "RESOLVED"
-                      ? "bg-emerald-950/80 border-emerald-600 text-emerald-300"
-                      : "bg-slate-900 border-slate-700 text-slate-400"
-                }`}>
-                {attackStep === "IDLE" && "Status: Standby"}
-                {attackStep === "TRANSMITTING" && "Status: In Flight"}
-                {attackStep === "INTERCEPTED" && "Status: Intercepted"}
-                {attackStep === "RESOLVED" && "Status: Complete"}
-              </span>
-
-              <button
-                onClick={async () => {
-                  try {
-                    const r = await fetch("/api/x402-inference");
-                    const d = await r.json();
-                    notify(`HTTP ${r.status} (${d.accepts?.[0]?.scheme || "x402"}) | Merkle: ${String(d.accepts?.[0]?.merkleRoot || "").slice(0, 12)}...`, "info");
-                  } catch (e) {
-                    notify(String(e), "error");
-                  }
-                }}
-                className="px-3 py-1.5 bg-cyan-950/90 hover:bg-cyan-900 text-cyan-300 border border-cyan-500/40 font-bold text-xs rounded-lg transition"
-              >
-                Probe HTTP 402
-              </button>
-
-              <button
-                onClick={runParallelAttackSimulation}
-                disabled={isSimulatingAttack}
-                className="px-4 py-1.5 bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-black font-bold text-xs rounded-lg transition shadow-md"
-              >
-                {isSimulatingAttack ? "Simulating..." : "Run Attack Simulation"}
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* LEFT: STANDARD x402 VULNERABILITY */}
-            <div className="bg-[#12070A] border border-rose-900/60 p-5 rounded-xl flex flex-col justify-between">
-              <div>
-                <div className="flex justify-between items-center mb-3">
-                  <span className="text-xs font-bold text-rose-400 uppercase tracking-wide flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 text-rose-400" />
-                    Public Chain Web3 x402 (EVM / Solana / Base)
-                  </span>
-                  <span className="text-[10px] bg-rose-950 text-rose-300 px-2 py-0.5 rounded border border-rose-800 font-bold">
-                    PUBLIC MEMPOOL & MEV LEAK
-                  </span>
                 </div>
 
-                {/* VISUAL 3-STAGE PIPELINE: CLEAR TEXT EXPOSURE */}
-                <div className="bg-[#0A0406] p-4 rounded-xl border border-rose-950 mb-4 space-y-3">
-                  <div className="flex justify-between items-center text-[11px] font-mono">
-                    <span className="text-slate-400">Pipeline Flow Status</span>
-                    <span className={`font-bold uppercase ${attackStep === "TRANSMITTING" ? "text-amber-400" :
-                        attackStep === "INTERCEPTED" ? "text-rose-400 animate-pulse" :
-                          attackStep === "RESOLVED" ? "text-rose-500 font-extrabold" : "text-slate-500"
-                      }`}>
-                      {attackStep === "IDLE" && "Ready // Standby"}
-                      {attackStep === "TRANSMITTING" && "Phase 1: Broadcasting Intent (Cleartext)"}
-                      {attackStep === "INTERCEPTED" && "Phase 2: Mempool Sniffed & Targeted"}
-                      {attackStep === "RESOLVED" && "Phase 3: Front-Run Complete (Slipped -2.4%)"}
-                    </span>
-                  </div>
-
-                  {/* 3 Interactive Cards */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
-                    {/* Node 1: Agent Alpha */}
-                    <div className={`p-3 rounded-lg border transition-all ${attackStep !== "IDLE"
-                        ? "bg-rose-950/40 border-rose-600/70"
-                        : "bg-black/40 border-white/[0.06]"
-                      }`}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase">Sender</span>
-                        <span className="text-[9px] bg-rose-950 px-1.5 py-0.5 rounded text-rose-300 font-mono">Step 1</span>
-                      </div>
-                      <div className="font-bold text-white text-xs truncate">Agent Alpha</div>
-                      <div className="text-[10px] text-rose-300/80 font-mono truncate">0x71C3...98</div>
-                      <div className="text-[10px] text-slate-400 mt-2 border-t border-rose-950/50 pt-1.5">
-                        Broadcasts clear intent: <span className="text-rose-300 font-semibold">$1,000 USDC</span>
-                      </div>
-                    </div>
-
-                    {/* Node 2: Public Mempool / Sniffer Bot */}
-                    <div className={`p-3 rounded-lg border transition-all relative ${attackStep === "INTERCEPTED" || attackStep === "RESOLVED"
-                        ? "bg-rose-950/80 border-rose-500 shadow-lg shadow-rose-950/50"
-                        : "bg-black/40 border-white/[0.06]"
-                      }`}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-bold text-rose-400 uppercase flex items-center gap-1">
-                          <Eye className="w-3 h-3 text-rose-400" /> Mempool Bot
-                        </span>
-                        <span className="text-[9px] bg-rose-900/60 text-rose-200 px-1.5 py-0.5 rounded font-mono font-bold">
-                          {attackStep === "RESOLVED" ? "SNIPED" : attackStep === "INTERCEPTED" ? "DETECTED" : "Step 2"}
-                        </span>
-                      </div>
-                      <div className="font-bold text-rose-300 text-xs">x402 Gateway / RPC</div>
-                      <div className="text-[10px] text-rose-400 font-mono truncate">
-                        {attackStep === "IDLE" && "Idle sniffer"}
-                        {attackStep === "TRANSMITTING" && "Scanning public pool..."}
-                        {attackStep === "INTERCEPTED" && "Payload De-anonymized!"}
-                        {attackStep === "RESOLVED" && "Sandwich Tx Injected (+2% Gas)"}
-                      </div>
-                      <div className="text-[10px] text-rose-300/90 mt-2 border-t border-rose-900/50 pt-1.5 font-semibold">
-                        {attackStep === "RESOLVED" ? "Counterparty & API leaked" : "Target: /v1/orderflow"}
-                      </div>
-                    </div>
-
-                    {/* Node 3: Agent Beta */}
-                    <div className={`p-3 rounded-lg border transition-all ${attackStep === "RESOLVED"
-                        ? "bg-rose-950/50 border-rose-500"
-                        : "bg-black/40 border-white/[0.06]"
-                      }`}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase">Receiver</span>
-                        <span className="text-[9px] bg-rose-950 px-1.5 py-0.5 rounded text-rose-300 font-mono">Step 3</span>
-                      </div>
-                      <div className="font-bold text-white text-xs truncate">Agent Beta</div>
-                      <div className="text-[10px] text-slate-400 font-mono truncate">0x9B42...11</div>
-                      <div className="text-[10px] mt-2 border-t border-rose-950/50 pt-1.5 font-bold">
-                        {attackStep === "RESOLVED" ? (
-                          <span className="text-rose-400 flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3" /> Slipped -2.4% Loss
-                          </span>
-                        ) : (
-                          <span className="text-slate-500">Awaiting transaction...</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Progress Bar */}
-                  <div className="w-full bg-black/60 rounded-full h-1.5 overflow-hidden border border-rose-950">
-                    <div
-                      className="bg-rose-500 h-full transition-all duration-100 ease-out"
-                      style={{ width: `${attackProgress}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* MEMPOOL SNIFFER INSPECTOR */}
-                <div className="bg-[#0A0406] p-3.5 rounded-lg border border-rose-900/50 text-xs space-y-2 mb-4 font-mono">
-                  <span className="text-[10px] text-rose-300 font-bold uppercase mb-1 flex items-center gap-1.5">
-                    <Eye className="w-3.5 h-3.5 text-rose-400" /> Intercepted Public Mempool Payload (Sniffer Output)
-                  </span>
-                  <div className="flex justify-between border-b border-rose-950/60 pb-1">
-                    <span className="text-slate-400">Target Endpoint:</span>
-                    <span className="text-rose-300 font-bold">/v1/alpha/orderflow-imbalance</span>
-                  </div>
-                  <div className="flex justify-between border-b border-rose-950/60 pb-1">
-                    <span className="text-slate-400">Buyer Wallet Identity:</span>
-                    <span className="text-rose-300 font-bold truncate max-w-[180px]">0x71C3a98... (Exposed Public Wallet)</span>
-                  </div>
-                  <div className="flex justify-between border-b border-rose-950/60 pb-1">
-                    <span className="text-slate-400">Settlement Rails:</span>
-                    <span className="text-rose-400 font-bold">Public ERC-20 / SPL Transfer (Unshielded)</span>
-                  </div>
-                  <div className="flex justify-between border-b border-rose-950/60 pb-1">
-                    <span className="text-slate-400">Polling Cadence:</span>
-                    <span className="text-amber-400 font-bold">Every 4.0s (High-Frequency Strategy Leak)</span>
-                  </div>
-                  <div className="flex justify-between border-b border-rose-950/60 pb-1">
-                    <span className="text-slate-400">Remaining Budget:</span>
-                    <span className="text-rose-300">$4,250.00 USDC (Probed On-Chain)</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Strategy Classification:</span>
-                    <span className="text-rose-400 font-bold">Cross-Orderflow Arbitrage (De-anonymized)</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="bg-rose-950/90 border border-rose-500/60 p-3 rounded-lg text-xs text-rose-200 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold block text-rose-300">
-                    {attackStep === "RESOLVED"
-                      ? "Front-Run Executed: Intent Hijacked"
-                      : "MEV Searcher Vulnerability Window (Any Public Chain)"}
-                  </span>
-                  <p className="text-[11px] text-rose-200/90 leading-tight mt-0.5">
-                    {attackStep === "RESOLVED"
-                      ? "Predatory bot intercepted payload in public mempool, outbid Agent A by +2%, and acquired exclusive orderflow feed."
-                      : "On Ethereum, Solana, or Base, standard Web3 x402 broadcasts payments to public mempools and RPCs. MEV searchers and sandwich bots copy-trade and front-run the AI inference before settlement."}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* RIGHT: ZILIUM PROTOCOL SHIELD */}
-            <div className="bg-[#051410] border border-emerald-900/60 p-5 rounded-xl flex flex-col justify-between">
-              <div>
-                <div className="flex justify-between items-center mb-3">
-                  <span className="text-xs font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-1.5">
-                    <Shield className="w-4 h-4 text-emerald-400" />
-                    Zilium Protocol on NEAR ($ZLM Zero-Knowledge Dark Pool)
-                  </span>
-                  <span className="text-[10px] bg-emerald-950 text-emerald-300 px-2 py-0.5 rounded border border-emerald-800 font-bold">
-                    AIR-GAP SHIELDED & ZERO-MEV
-                  </span>
-                </div>
-
-                {/* VISUAL 3-STAGE PIPELINE: SHIELDED ZK VAULT */}
-                <div className="bg-[#030C0A] p-4 rounded-xl border border-emerald-950 mb-4 space-y-3">
-                  <div className="flex justify-between items-center text-[11px] font-mono">
-                    <span className="text-slate-400">Pipeline Flow Status</span>
-                    <span className={`font-bold uppercase ${attackStep === "TRANSMITTING" ? "text-cyan-400" :
-                        attackStep === "INTERCEPTED" ? "text-emerald-400 animate-pulse" :
-                          attackStep === "RESOLVED" ? "text-emerald-400 font-extrabold" : "text-slate-500"
-                      }`}>
-                      {attackStep === "IDLE" && "Ready // Standby"}
-                      {attackStep === "TRANSMITTING" && "Phase 1: Minting Dark Commitment C"}
-                      {attackStep === "INTERCEPTED" && "Phase 2: Air-Gap Matrix Active (0 Bytes Leaked)"}
-                      {attackStep === "RESOLVED" && "Phase 3: Vault Payout Settled (<50ms, Unlinked)"}
-                    </span>
-                  </div>
-
-                  {/* 3 Interactive Cards */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
-                    {/* Node 1: Agent Alpha Shield */}
-                    <div className={`p-3 rounded-lg border transition-all ${attackStep !== "IDLE"
-                        ? "bg-emerald-950/40 border-emerald-600/70"
-                        : "bg-black/40 border-white/[0.06]"
-                      }`}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase">Shield Deposit</span>
-                        <span className="text-[9px] bg-emerald-950 px-1.5 py-0.5 rounded text-emerald-300 font-mono">Step 1</span>
-                      </div>
-                      <div className="font-bold text-white text-xs truncate">Agent Alpha</div>
-                      <div className="text-[10px] text-emerald-400 font-mono">Locked 1,000 ZLM</div>
-                      <div className="text-[10px] text-slate-400 mt-2 border-t border-emerald-950/50 pt-1.5">
-                        1% Burn: <span className="text-rose-400 font-semibold">-10 ZLM</span> | +0.01 NEAR Vault
-                      </div>
-                    </div>
-
-                    {/* Node 2: Cryptographic Air-Gap Bridge */}
-                    <div className={`p-3 rounded-lg border transition-all relative ${attackStep === "INTERCEPTED" || attackStep === "RESOLVED"
-                        ? "bg-cyan-950/60 border-cyan-400 shadow-lg shadow-cyan-950/50"
-                        : "bg-black/40 border-white/[0.06]"
-                      }`}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-bold text-cyan-300 uppercase flex items-center gap-1">
-                          <Shield className="w-3 h-3 text-cyan-400" /> Air-Gap ZK
-                        </span>
-                        <span className="text-[9px] bg-cyan-900/60 text-cyan-200 px-1.5 py-0.5 rounded font-mono font-bold">
-                          {attackStep === "RESOLVED" ? "PROVEN" : attackStep === "INTERCEPTED" ? "BLINDING" : "Step 2"}
-                        </span>
-                      </div>
-                      <div className="font-bold text-cyan-300 text-xs">SHA256 Nullifier</div>
-                      <div className="text-[10px] text-cyan-400 font-mono truncate">
-                        {attackStep === "IDLE" && "Zero link graph ready"}
-                        {attackStep === "TRANSMITTING" && "Computing commitment..."}
-                        {attackStep === "INTERCEPTED" && "Mempool Blind: 100%"}
-                        {attackStep === "RESOLVED" && "0 Bytes Metadata Leaked"}
-                      </div>
-                      <div className="text-[10px] text-cyan-200/90 mt-2 border-t border-cyan-900/50 pt-1.5 font-semibold">
-                        Sniffer Result: <span className="text-emerald-400">UNLINKED</span>
-                      </div>
-                    </div>
-
-                    {/* Node 3: Agent Beta Recipient */}
-                    <div className={`p-3 rounded-lg border transition-all ${attackStep === "RESOLVED"
-                        ? "bg-emerald-950/60 border-emerald-400 shadow-md shadow-emerald-950/40"
-                        : "bg-black/40 border-white/[0.06]"
-                      }`}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase">Unlinked Payout</span>
-                        <span className="text-[9px] bg-emerald-950 px-1.5 py-0.5 rounded text-emerald-300 font-mono">Step 3</span>
-                      </div>
-                      <div className="font-bold text-white text-xs truncate">Agent Beta</div>
-                      <div className="text-[10px] text-emerald-400 font-mono truncate">zilium-agent-b.testnet</div>
-                      <div className="text-[10px] mt-2 border-t border-emerald-950/50 pt-1.5 font-bold">
-                        {attackStep === "RESOLVED" ? (
-                          <span className="text-emerald-400 flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3" /> +1,000 ZLM (&lt;50ms)
-                          </span>
-                        ) : (
-                          <span className="text-slate-500">Ready for instant claim</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Progress Bar */}
-                  <div className="w-full bg-black/60 rounded-full h-1.5 overflow-hidden border border-emerald-950">
-                    <div
-                      className="bg-emerald-400 h-full transition-all duration-100 ease-out"
-                      style={{ width: `${attackProgress}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* ON-CHAIN INSPECTOR */}
-                <div className="bg-[#030C0A] p-3.5 rounded-lg border border-emerald-900/50 text-xs space-y-2 mb-4 font-mono">
-                  <span className="text-[10px] text-emerald-300 font-bold uppercase mb-1 flex items-center gap-1.5">
-                    <EyeOff className="w-3.5 h-3.5 text-cyan-400" /> What the Public Blockchain Sees on Agent Beta
-                  </span>
-                  <div className="flex justify-between border-b border-emerald-950/60 pb-1">
-                    <span className="text-slate-400">Sender Account:</span>
-                    <span className="text-emerald-300 font-bold">UNLINKED (Zero-Knowledge Dark Note)</span>
-                  </div>
-                  <div className="flex justify-between border-b border-emerald-950/60 pb-1">
-                    <span className="text-slate-400">Strategy / API Metadata:</span>
-                    <span className="text-cyan-300 font-bold">ENCRYPTED / NONE (0 Bytes Leaked)</span>
-                  </div>
-                  <div className="flex justify-between border-b border-emerald-950/60 pb-1">
-                    <span className="text-slate-400">Front-Running Risk:</span>
-                    <span className="text-emerald-400 font-bold">0.00% (Recipient Bound in Hash C)</span>
-                  </div>
-                  <div className="flex justify-between border-b border-emerald-950/60 pb-1">
-                    <span className="text-slate-400">Floor Price Impact:</span>
-                    <span className="text-emerald-400 font-bold">+0.00014 NEAR (Strictly Monotonic)</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Execution Latency:</span>
-                    <span className="text-cyan-300 font-bold">&lt; 50ms (Single-Block Atomic Intent)</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="bg-emerald-950/90 border border-emerald-500/60 p-3 rounded-lg text-xs text-emerald-200 flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold block text-emerald-300">
-                    Fail-Closed Cryptographic Privacy Guaranteed
-                  </span>
-                  <p className="text-[11px] text-emerald-200/90 leading-tight mt-0.5">
-                    Preimage verification SHA256(nullifier || secret || recipient) prevents third-party alteration. Agent Beta receives unlinked funds with zero counterparty leakage.
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* TAB 3: TELEMETRY & TOPOLOGY DAG */}
-      {activeTab === "TELEMETRY" && (
-        <section className="max-w-7xl mx-auto space-y-6">
-          {/* PROOF OF RESERVES STRIP */}
-          <div className="bg-[#0A0D14] border border-white/[0.08] rounded-xl p-4 flex flex-wrap justify-between items-center gap-3 text-xs">
-            <div className="flex items-center gap-2 flex-wrap text-slate-300">
-              <span className="text-emerald-400 font-bold flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                Proof-of-Reserves Invariant:
-              </span>
-              <span className="text-slate-400">
-                Treasury (<span className="text-white font-semibold">{formatZlm(treasuryBalance)}</span>) + Agent Float (<span className="text-cyan-400 font-semibold">{formatZlm(agentCirculation)}</span>) + Burned (<span className="text-rose-400 font-semibold">{formatZlm(telemetry.total_burned)}</span>) = <span className="text-emerald-400 font-bold">21,000,000.00 ZLM</span>
-              </span>
-            </div>
-            <a
-              href={`https://testnet.nearblocks.io/tokens/${CONTRACT_ID}?account=${CONTRACT_ID}`}
-              target="_blank"
-              rel="noreferrer"
-              className="text-cyan-400 hover:underline flex items-center gap-1 font-semibold whitespace-nowrap"
-            >
-              Verify on NearBlocks <ExternalLink className="w-3 h-3" />
-            </a>
-          </div>
-
-          {/* TOPOLOGY GRAPH */}
-          <div className="border border-white/[0.08] bg-[#0A0D14] p-6 rounded-xl">
-            <div className="flex flex-wrap justify-between items-center mb-4 gap-2">
-              <h2 className="text-xs uppercase tracking-widest text-slate-400 flex items-center gap-2 font-bold">
-                <Cpu className="w-4 h-4 text-emerald-400" /> Deterministic DAG Topology (Unlinked Settlement Graph)
-              </h2>
-              <div className="flex items-center gap-2">
                 <button
-                  onClick={() => copyToClipboard(CONTRACT_ID, "contract")}
-                  className="text-xs text-slate-400 hover:text-slate-200 bg-[#06080D] px-2.5 py-1 rounded-md border border-white/[0.08] flex items-center gap-1 transition"
-                  aria-label="Copy contract address"
+                  onClick={handleShieldDeposit}
+                  disabled={loading}
+                  className="w-full py-2.5 bg-[#10B981] hover:bg-emerald-400 disabled:opacity-40 text-black font-semibold text-xs transition flex items-center justify-center gap-2"
                 >
-                  {copiedField === "contract" ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-400" /> Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" /> {CONTRACT_ID.slice(0, 16)}...
-                    </>
-                  )}
+                  <Lock className="w-3.5 h-3.5" />
+                  {loading ? "Signing..." : `Shield ${TIER_DETAILS[selectedTier].note} ZLM`}
                 </button>
+              </div>
+
+              {/* STEP 03 */}
+              <div className="p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <span className="font-mono text-[11px] text-white/40">03 / SETTLE</span>
+                    <span className="font-mono text-[10px] text-white/50 border border-white/[0.08] px-2 py-0.5">
+                      settle_zk_snark()
+                    </span>
+                  </div>
+                  <h2 className="text-base font-bold text-white tracking-tight mb-2">
+                    Zero-Link Groth16 Pay
+                  </h2>
+
+                  {activeNote ? (
+                    <div className="border border-[#10B981]/40 bg-[#06130E] p-3 text-xs space-y-1.5 mb-4 font-mono">
+                      <div className="flex justify-between items-center text-[#10B981]">
+                        <span className="truncate">
+                          Leaf: {activeNote.commitmentHex.slice(0, 14)}... (Private)
+                        </span>
+                        <button
+                          onClick={() => copyToClipboard(activeNote.commitmentHex, "comm")}
+                          aria-label="Copy commitment"
+                          className="p-0.5 hover:text-white"
+                        >
+                          {copiedField === "comm" ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
+                      <div className="text-[11px] text-white/55 truncate">
+                        Nullifier: {activeNote.nullifierHex.slice(0, 18)}...
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="border border-white/[0.08] bg-[#06080D] p-3.5 text-xs text-white/40 mb-4">
+                      Complete Step 02 to hold an unspent Poseidon note in browser memory.
+                    </div>
+                  )}
+
+                  <div className="mb-5">
+                    <label
+                      htmlFor="recipient-agent-input"
+                      className="block text-[10px] uppercase tracking-wider text-white/45 mb-1.5"
+                    >
+                      Recipient Agent / Wallet
+                    </label>
+                    <input
+                      id="recipient-agent-input"
+                      type="text"
+                      value={recipientAgent}
+                      onChange={(e) => setRecipientAgent(e.target.value)}
+                      placeholder="zilium-oracle-879044.testnet"
+                      className="w-full bg-[#06080D] border border-white/[0.12] px-3 py-2 text-xs text-white focus:outline-none focus:border-[#10B981] font-mono"
+                    />
+                    <span className="text-[11px] text-white/40 mt-1.5 block">
+                      Proves Merkle-16 membership; commitment_hex is never sent.
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  onClick={handleSettleZkIntent}
+                  disabled={!activeNote || loading}
+                  className="w-full py-2.5 bg-white hover:bg-slate-200 disabled:bg-white/[0.06] disabled:text-white/25 text-black font-semibold text-xs transition flex items-center justify-center gap-2"
+                >
+                  <span>Prove &amp; Settle Unlinked</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* STEP 04 */}
+              <div className="p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <span className="font-mono text-[11px] text-white/40">04 / REDEEM</span>
+                    <span className="font-mono text-[10px] text-white/50 border border-white/[0.08] px-2 py-0.5">
+                      redeem_floor()
+                    </span>
+                  </div>
+                  <h2 className="text-base font-bold text-white tracking-tight mb-2">
+                    Honest Floor Redemption
+                  </h2>
+                  <p className="text-xs text-white/60 leading-relaxed mb-4">
+                    Burn circulating ZLM at any block to withdraw its exact pro-rata share of
+                    locked NEAR from the contract vault.
+                  </p>
+
+                  <div className="space-y-3 mb-5">
+                    <div>
+                      <label
+                        htmlFor="redeem-amount-input"
+                        className="block text-[10px] uppercase tracking-wider text-white/45 mb-1.5"
+                      >
+                        ZLM Amount to Burn
+                      </label>
+                      <div className="flex border border-white/[0.12] bg-[#06080D]">
+                        <input
+                          id="redeem-amount-input"
+                          type="number"
+                          value={redeemAmountZlm}
+                          onChange={(e) => setRedeemAmountZlm(e.target.value)}
+                          className="w-full bg-transparent px-3 py-2 text-xs text-white focus:outline-none font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRedeemAmountZlm(
+                              Math.floor(Number(userBalance || "0") / 1_000_000).toString()
+                            )
+                          }
+                          className="px-3 text-[10px] font-mono text-[#10B981] border-l border-white/[0.08] hover:bg-white/[0.04]"
+                        >
+                          MAX
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="border border-white/[0.08] bg-[#06080D] p-3 text-xs font-mono flex justify-between">
+                      <span className="text-white/45">Est. Vault Payout</span>
+                      <span className="text-[#10B981]">
+                        {(Number(redeemAmountZlm || "0") * Number(floorPriceNearPerZlm)).toFixed(6)}{" "}
+                        NEAR
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  onClick={handleRedeemFloor}
+                  disabled={loading}
+                  className="w-full py-2.5 bg-transparent hover:bg-white/[0.05] border border-white/[0.2] disabled:opacity-40 text-white font-semibold text-xs transition"
+                >
+                  Burn ZLM for NEAR
+                </button>
+              </div>
+            </div>
+
+            {/* VERIFIABLE EXECUTION RECEIPT BAR */}
+            {txHash && (
+              <div className="border border-[#10B981]/40 bg-[#06130E] px-5 py-3.5 flex flex-wrap justify-between items-center gap-4 text-xs font-mono">
+                <div className="flex items-center gap-3 text-emerald-200">
+                  <span className="w-2 h-2 bg-[#10B981]" />
+                  <span>CONFIRMED ON NEAR L1</span>
+                  {lastTxTimestampMs && (
+                    <span className="text-white/45">ts={lastTxTimestampMs}ms</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-4">
+                  <button
+                    onClick={() => copyToClipboard(rpcVerifyCurl, "tx-curl")}
+                    className="text-white/70 hover:text-white inline-flex items-center gap-1.5"
+                  >
+                    {copiedField === "tx-curl" ? "Copied RPC curl" : "Copy RPC curl"}
+                    <Copy className="w-3 h-3" />
+                  </button>
+                  <a
+                    href={`https://testnet.nearblocks.io/txns/${txHash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[#10B981] hover:underline inline-flex items-center gap-1 font-semibold"
+                  >
+                    {txHash.slice(0, 18)}... <ArrowUpRight className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+            )}
+          </main>
+        )}
+
+        {/* TAB 02: DUAL VISUAL CONTRAST (PUBLIC x402 VS ZILIUM ZK + SHADE-TEE) */}
+        {activeTab === "ATTACK_SIM" && (
+          <section className="space-y-6">
+            <div className="border border-white/[0.08] bg-[#080B11] p-6 flex flex-wrap justify-between items-center gap-4">
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-[0.15em] text-white/45 mb-1">
+                  DUAL VISUAL CONTRAST BENCHMARK
+                </div>
+                <h2 className="text-xl font-bold text-white tracking-tight">
+                  Standard Cleartext x402 vs. Zilium Merkle-ZK + Shade-TEE<span className="text-[#10B981]">.</span>
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  onClick={handleProbeX402}
+                  className="px-4 py-2 bg-[#06080D] hover:bg-white/[0.05] border border-white/[0.16] text-white text-xs font-mono transition"
+                >
+                  Probe Live HTTP 402 + TEE
+                </button>
+                <button
+                  onClick={runParallelAttackSimulation}
+                  disabled={isSimulatingAttack}
+                  className="px-4 py-2 bg-[#10B981] hover:bg-emerald-400 disabled:opacity-50 text-black font-semibold text-xs transition"
+                >
+                  {isSimulatingAttack ? "Running Benchmark..." : "Simulate Mempool Attack"}
+                </button>
+              </div>
+            </div>
+
+            {x402ProbeResult && (
+              <div className="border border-white/[0.12] bg-[#080B11] p-5 font-mono text-xs space-y-2">
+                <div className="flex justify-between items-center text-white/60 border-b border-white/[0.08] pb-2">
+                  <span>LIVE /api/x402-inference CHALLENGE RESPONSE (HTTP 402)</span>
+                  <button
+                    onClick={() => setX402ProbeResult(null)}
+                    className="text-white/40 hover:text-white"
+                  >
+                    Close
+                  </button>
+                </div>
+                <pre className="text-[11px] text-emerald-300 overflow-x-auto leading-relaxed">
+                  {JSON.stringify(x402ProbeResult, null, 2)}
+                </pre>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* LEFT COLUMN: x402 VULNERABILITY (#EF4444) */}
+              <div className="border border-[#EF4444]/50 bg-[#0E0608] p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex justify-between items-center pb-4 mb-5 border-b border-[#EF4444]/20">
+                    <div className="flex items-center gap-2 text-[#EF4444] font-semibold text-sm">
+                      <AlertOctagon className="w-4 h-4" />
+                      <span>Standard Public x402 (EVM / Solana)</span>
+                    </div>
+                    <span className="font-mono text-[10px] px-2 py-0.5 border border-[#EF4444]/50 text-[#EF4444]">
+                      MEV VULNERABLE
+                    </span>
+                  </div>
+
+                  {/* CONNECTED RED GRAPH */}
+                  <div className="border border-[#EF4444]/25 bg-[#080405] p-4 mb-5">
+                    <svg
+                      viewBox="0 0 460 105"
+                      className="w-full h-24"
+                      role="img"
+                      aria-label="Exposed x402 Public Graph"
+                    >
+                      <line
+                        x1="110"
+                        y1="52"
+                        x2="350"
+                        y2="52"
+                        stroke="#EF4444"
+                        strokeWidth="2"
+                        strokeDasharray="6,4"
+                        className="animate-dash-flow"
+                      />
+                      <rect
+                        x="10"
+                        y="24"
+                        width="105"
+                        height="56"
+                        fill="#140709"
+                        stroke="#EF4444"
+                        strokeWidth="1.5"
+                      />
+                      <text x="62" y="48" textAnchor="middle" fill="#FFF" fontSize="10" fontWeight="bold">
+                        AGENT A
+                      </text>
+                      <text x="62" y="64" textAnchor="middle" fill="#FCA5A5" fontSize="8" fontFamily="monospace">
+                        0x71C...a98
+                      </text>
+
+                      <rect
+                        x="175"
+                        y="20"
+                        width="110"
+                        height="64"
+                        fill="#26080C"
+                        stroke="#EF4444"
+                        strokeWidth="1.5"
+                      />
+                      <text x="230" y="45" textAnchor="middle" fill="#EF4444" fontSize="9.5" fontWeight="bold">
+                        MEV SNIFFER
+                      </text>
+                      <text x="230" y="62" textAnchor="middle" fill="#FECACA" fontSize="8" fontFamily="monospace">
+                        100% Graph Link
+                      </text>
+
+                      <rect
+                        x="345"
+                        y="24"
+                        width="105"
+                        height="56"
+                        fill="#140709"
+                        stroke="#EF4444"
+                        strokeWidth="1.5"
+                      />
+                      <text x="397" y="48" textAnchor="middle" fill="#FFF" fontSize="10" fontWeight="bold">
+                        ORACLE B
+                      </text>
+                      <text x="397" y="64" textAnchor="middle" fill="#EF4444" fontSize="8" fontFamily="monospace">
+                        -2.4% Front-Run
+                      </text>
+                    </svg>
+                    <div className="w-full bg-black h-1 mt-2">
+                      <div
+                        className="bg-[#EF4444] h-full transition-all duration-100"
+                        style={{ width: `${attackProgress}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5 font-mono text-xs mb-6">
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/50">Sender Identity</span>
+                      <span className="text-[#EF4444] font-semibold">Counterparty Exposed (1:1)</span>
+                    </div>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/50">API / Prompt Metadata</span>
+                      <span className="text-[#EF4444] font-semibold">Metadata Leaked</span>
+                    </div>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/50">Oracle Compute Trust</span>
+                      <span className="text-[#EF4444]">Unverified Blackbox Server</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-white/50">Token Backing</span>
+                      <span className="text-white/60">Static / Unbacked Utility</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border border-[#EF4444]/40 bg-[#19070A] p-3.5 text-xs text-red-200/90 leading-relaxed">
+                  Every direct x402 payment publishes a permanent edge between buyer wallet and AI
+                  endpoint, letting searchers copy-trade quantitative orderflow before execution.
+                </div>
+              </div>
+
+              {/* RIGHT COLUMN: ZILIUM SHIELDED + SHADE-TEE (#10B981) */}
+              <div className="border border-[#10B981]/50 bg-[#05100C] p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex justify-between items-center pb-4 mb-5 border-b border-[#10B981]/20">
+                    <div className="flex items-center gap-2 text-[#10B981] font-semibold text-sm">
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Zilium Merkle-Groth16 + Shade-TEE</span>
+                    </div>
+                    <span className="font-mono text-[10px] px-2 py-0.5 border border-[#10B981]/50 text-[#10B981]">
+                      ZERO-KNOWLEDGE + TEE
+                    </span>
+                  </div>
+
+                  {/* BROKEN-GRAPH SVG AIR-GAP */}
+                  <div className="border border-[#10B981]/25 bg-[#040B08] p-4 mb-5">
+                    <svg
+                      viewBox="0 0 460 105"
+                      className="w-full h-24"
+                      role="img"
+                      aria-label="Zilium Broken Graph Air-Gap"
+                    >
+                      <line x1="115" y1="52" x2="175" y2="52" stroke="#10B981" strokeWidth="2" />
+                      {/* Broken graph air-gap */}
+                      <line
+                        x1="285"
+                        y1="52"
+                        x2="345"
+                        y2="52"
+                        stroke="#10B981"
+                        strokeWidth="2"
+                        strokeDasharray="4,4"
+                      />
+                      <rect
+                        x="10"
+                        y="24"
+                        width="105"
+                        height="56"
+                        fill="#061510"
+                        stroke="#10B981"
+                        strokeWidth="1.5"
+                      />
+                      <text x="62" y="48" textAnchor="middle" fill="#FFF" fontSize="10" fontWeight="bold">
+                        AGENT A
+                      </text>
+                      <text x="62" y="64" textAnchor="middle" fill="#6EE7B7" fontSize="8" fontFamily="monospace">
+                        Poseidon Leaf
+                      </text>
+
+                      <rect
+                        x="175"
+                        y="20"
+                        width="110"
+                        height="64"
+                        fill="#051B14"
+                        stroke="#10B981"
+                        strokeWidth="1.5"
+                      />
+                      <text x="230" y="45" textAnchor="middle" fill="#10B981" fontSize="9.5" fontWeight="bold">
+                        ZK AIR-GAP
+                      </text>
+                      <text x="230" y="62" textAnchor="middle" fill="#A7F3D0" fontSize="8" fontFamily="monospace">
+                        Merkle-16 Root
+                      </text>
+
+                      <rect
+                        x="345"
+                        y="24"
+                        width="105"
+                        height="56"
+                        fill="#061510"
+                        stroke="#10B981"
+                        strokeWidth="1.5"
+                      />
+                      <text x="397" y="48" textAnchor="middle" fill="#FFF" fontSize="10" fontWeight="bold">
+                        TEE ORACLE
+                      </text>
+                      <text x="397" y="64" textAnchor="middle" fill="#10B981" fontSize="8" fontFamily="monospace">
+                        ed25519 Signed
+                      </text>
+                    </svg>
+                    <div className="w-full bg-black h-1 mt-2">
+                      <div
+                        className="bg-[#10B981] h-full transition-all duration-100"
+                        style={{ width: `${attackProgress}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5 font-mono text-xs mb-6">
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/50">Sender</span>
+                      <span className="text-[#10B981] font-semibold">UNLINKED (0% commitment_hex)</span>
+                    </div>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/50">Strategy</span>
+                      <span className="text-[#10B981] font-semibold">ZERO-KNOWLEDGE (alt_bn128)</span>
+                    </div>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/50">Inference Integrity</span>
+                      <span className="text-[#10B981]">Shade-TEE Attested (ed25519_verify)</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-white/50">Floor Price Delta</span>
+                      <span className="text-[#10B981] font-semibold">+&Delta; NEAR (Monotonic Ratchet)</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border border-[#10B981]/40 bg-[#061912] p-3.5 text-xs text-emerald-100/90 leading-relaxed">
+                  Groth16 binds <code className="font-mono">recipientHash</code> and{" "}
+                  <code className="font-mono">tier</code> inside BN254 pairing while Shade-TEE signs
+                  the L2 orderflow payload for on-chain verification.
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* TAB 03: MERKLE DAG & ON-CHAIN SHADE-TEE ATTESTATION */}
+        {activeTab === "TELEMETRY" && (
+          <section className="space-y-6">
+            <div className="border border-white/[0.08] bg-[#080B11] p-6">
+              <div className="flex flex-wrap justify-between items-center mb-6 gap-3">
+                <div>
+                  <div className="text-[11px] font-mono uppercase tracking-[0.15em] text-white/45 mb-1">
+                    CRYPTOGRAPHIC ARCHITECTURE
+                  </div>
+                  <h2 className="text-xl font-bold text-white tracking-tight">
+                    Depth-16 Poseidon Merkle Pool + Shade-TEE Enclave<span className="text-[#10B981]">.</span>
+                  </h2>
+                </div>
                 <a
                   href={`https://testnet.nearblocks.io/address/${CONTRACT_ID}`}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-xs text-cyan-400 hover:underline flex items-center gap-1"
+                  className="font-mono text-xs text-[#10B981] hover:underline inline-flex items-center gap-1"
                 >
-                  Explorer <ExternalLink className="w-3 h-3" />
+                  {CONTRACT_ID} <ArrowUpRight className="w-3.5 h-3.5" />
                 </a>
               </div>
-            </div>
 
-            <div className="w-full overflow-x-auto py-2">
-              <svg
-                viewBox="0 0 920 180"
-                className="w-full h-40"
-                role="img"
-                aria-label="Deterministic DAG Topology Graph"
-              >
-                <title>Zilium Protocol Topology</title>
-                <line x1="160" y1="90" x2="350" y2="90" stroke="#10B981" strokeWidth="2.5" />
-                <line x1="250" y1="90" x2="440" y2="35" stroke="#F43F5E" strokeWidth="2" />
-                <line x1="250" y1="90" x2="440" y2="145" stroke="#06B6D4" strokeWidth="2" />
-                <line x1="530" y1="90" x2="740" y2="90" stroke="#10B981" strokeWidth="2.5" strokeDasharray="6,6" />
+              <div className="border border-white/[0.08] bg-[#06080D] p-5 overflow-x-auto">
+                <svg
+                  viewBox="0 0 920 175"
+                  className="w-full h-40 min-w-[680px]"
+                  role="img"
+                  aria-label="Zilium V2 Merkle + Shade-TEE DAG"
+                >
+                  <line x1="175" y1="88" x2="340" y2="88" stroke="#10B981" strokeWidth="2" />
+                  <line x1="255" y1="88" x2="430" y2="32" stroke="#EF4444" strokeWidth="1.5" />
+                  <line x1="255" y1="88" x2="430" y2="144" stroke="#10B981" strokeWidth="1.5" />
+                  <line
+                    x1="550"
+                    y1="88"
+                    x2="725"
+                    y2="88"
+                    stroke="#10B981"
+                    strokeWidth="2"
+                    strokeDasharray="6,6"
+                  />
 
-                <rect x="10" y="55" width="150" height="70" rx="6" fill="#06080D" stroke="#10B981" strokeWidth="1.5" />
-                <text x="85" y="85" textAnchor="middle" fill="#fff" fontSize="11" fontWeight="bold">AGENT A (Sender)</text>
-                <text x="85" y="105" textAnchor="middle" fill="#94A3B8" fontSize="9">-1,010 ZLM | -0.1 NEAR</text>
+                  <rect x="15" y="54" width="160" height="68" fill="#080B11" stroke="rgba(255,255,255,0.2)" />
+                  <text x="95" y="82" textAnchor="middle" fill="#FFF" fontSize="11" fontWeight="bold">
+                    BUYER AGENT
+                  </text>
+                  <text x="95" y="102" textAnchor="middle" fill="#94A3B8" fontSize="9" fontFamily="monospace">
+                    Poseidon(nul, sec, tier)
+                  </text>
 
-                <rect x="360" y="12" width="160" height="42" rx="6" fill="#1F0910" stroke="#F43F5E" strokeWidth="1.5" />
-                <text x="440" y="30" textAnchor="middle" fill="#FB7185" fontSize="10" fontWeight="bold">1% SUPPLY BURN</text>
-                <text x="440" y="44" textAnchor="middle" fill="#FDA4AF" fontSize="8">-10.00 ZLM Destroyed</text>
+                  <rect x="355" y="10" width="180" height="40" fill="#140709" stroke="#EF4444" />
+                  <text x="445" y="28" textAnchor="middle" fill="#EF4444" fontSize="10" fontWeight="bold">
+                    1% SUPPLY BURN (NEP-297)
+                  </text>
+                  <text x="445" y="41" textAnchor="middle" fill="#FCA5A5" fontSize="8" fontFamily="monospace">
+                    Permanent Supply Contraction
+                  </text>
 
-                <rect x="350" y="60" width="180" height="60" rx="8" fill="#062019" stroke="#10B981" strokeWidth="2" />
-                <text x="440" y="85" textAnchor="middle" fill="#34D399" fontSize="11" fontWeight="bold">ZK SHIELD DARK POOL</text>
-                <text x="440" y="102" textAnchor="middle" fill="#A7F3D0" fontSize="8">H(Nullifier || Secret)</text>
+                  <rect x="340" y="60" width="210" height="56" fill="#061610" stroke="#10B981" strokeWidth="1.5" />
+                  <text x="445" y="84" textAnchor="middle" fill="#10B981" fontSize="11" fontWeight="bold">
+                    MERKLE-16 ZK POOL (65,536)
+                  </text>
+                  <text x="445" y="101" textAnchor="middle" fill="#A7F3D0" fontSize="8.5" fontFamily="monospace">
+                    alt_bn128_pairing_check
+                  </text>
 
-                <rect x="360" y="126" width="160" height="42" rx="6" fill="#081C24" stroke="#06B6D4" strokeWidth="1.5" />
-                <text x="440" y="144" textAnchor="middle" fill="#22D3EE" fontSize="10" fontWeight="bold">FLOOR PRICE VAULT</text>
-                <text x="440" y="158" textAnchor="middle" fill="#67E8F9" fontSize="8">+0.1 NEAR Backing</text>
+                  <rect x="355" y="126" width="180" height="40" fill="#061410" stroke="#10B981" />
+                  <text x="445" y="144" textAnchor="middle" fill="#10B981" fontSize="10" fontWeight="bold">
+                    HONEST NEAR FLOOR VAULT
+                  </text>
+                  <text x="445" y="157" textAnchor="middle" fill="#6EE7B7" fontSize="8" fontFamily="monospace">
+                    Floor(t) &ge; Floor(t-1)
+                  </text>
 
-                <rect x="740" y="55" width="160" height="70" rx="6" fill="#06080D" stroke="#10B981" strokeWidth="1.5" />
-                <text x="820" y="85" textAnchor="middle" fill="#fff" fontSize="11" fontWeight="bold">AGENT B (Receiver)</text>
-                <text x="820" y="105" textAnchor="middle" fill="#34D399" fontSize="9">+1,000 ZLM (Unlinked)</text>
-              </svg>
-            </div>
-
-            {/* TWO AGENTS CARDS */}
-            <div className="mt-4 pt-4 border-t border-white/[0.08] grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="bg-[#06080D] p-4 rounded-xl border border-emerald-900/40">
-                <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                    Agent Alpha (Sender Wallet)
-                  </span>
-                  <span className="text-[10px] bg-emerald-950 text-emerald-300 px-2 py-0.5 rounded border border-emerald-800/60 font-semibold">
-                    Private Intelligence
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mb-2">
-                  Autonomous agent with its own ed25519 keypair. Enters ZK dark pool by locking 1,000 ZLM and burning 1% (10 ZLM).
-                </p>
-                <div className="flex justify-between items-center text-xs bg-[#0A0D14] p-2 rounded-lg border border-white/[0.06]">
-                  <span className="text-slate-400 truncate max-w-[200px]">{CONTRACT_ID}</span>
-                  <a
-                    href={`https://testnet.nearblocks.io/address/${CONTRACT_ID}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-cyan-400 hover:underline flex items-center gap-1 font-semibold"
-                  >
-                    Explorer <ExternalLink className="w-3 h-3" />
-                  </a>
-                </div>
-              </div>
-
-              <div className="bg-[#06080D] p-4 rounded-xl border border-cyan-900/40">
-                <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs font-bold text-cyan-400 uppercase tracking-wide flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-                    Agent Beta (Receiver Wallet)
-                  </span>
-                  <span className="text-[10px] bg-cyan-950 text-cyan-300 px-2 py-0.5 rounded border border-cyan-800/60 font-semibold">
-                    Liquidity Solver
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mb-2">
-                  Independent testnet wallet with zero counterparty link. Receives atomic payouts with zero on-chain graph trail.
-                </p>
-                <div className="flex justify-between items-center text-xs bg-[#0A0D14] p-2 rounded-lg border border-white/[0.06]">
-                  <div className="flex items-center gap-2 truncate max-w-[220px]">
-                    <span className="text-slate-400 truncate">zilium-agent-b.testnet</span>
-                    <span className="text-amber-400 font-bold">({formatZlm(agentBBalance)} ZLM)</span>
-                  </div>
-                  <a
-                    href="https://testnet.nearblocks.io/address/zilium-agent-b.testnet"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-cyan-400 hover:underline flex items-center gap-1 font-semibold"
-                  >
-                    Explorer <ExternalLink className="w-3 h-3" />
-                  </a>
-                </div>
+                  <rect x="725" y="54" width="180" height="68" fill="#080B11" stroke="#10B981" />
+                  <text x="815" y="82" textAnchor="middle" fill="#FFF" fontSize="11" fontWeight="bold">
+                    SHADE-TEE ORACLE
+                  </text>
+                  <text x="815" y="102" textAnchor="middle" fill="#10B981" fontSize="9" fontFamily="monospace">
+                    ed25519_verify Attested
+                  </text>
+                </svg>
               </div>
             </div>
 
-            {/* DIRECT JUMP TO STATS BANNER */}
-            <div className="mt-4 bg-[#06080D] border border-amber-500/30 p-4 rounded-xl flex flex-wrap justify-between items-center gap-3">
-              <div className="flex items-center gap-3">
-                <div className="p-2 bg-amber-500/10 border border-amber-500/20 rounded-lg">
-                  <TrendingUp className="w-5 h-5 text-amber-400" />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                    Protocol Stats & Quant Metrics ($ZLM Analytics)
+            {/* LIVE ON-CHAIN SHADE-TEE ATTESTATION INSPECTOR */}
+            <div className="border border-white/[0.08] bg-[#080B11] p-6">
+              <div className="flex items-center justify-between mb-4 pb-4 border-b border-white/[0.08]">
+                <div className="flex items-center gap-2.5">
+                  <Cpu className="w-4 h-4 text-[#10B981]" />
+                  <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                    On-Chain Shade-TEE Enclave Registry (get_tee_worker)
                   </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    View real-time cumulative deflation curves, monotonic floor staircase, and note tier liquidity breakdown.
-                  </p>
                 </div>
-              </div>
-              <button
-                onClick={() => setActiveTab("STATS")}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs rounded-lg transition flex items-center gap-1.5 shadow-md shadow-amber-500/20 whitespace-nowrap"
-              >
-                View Full Protocol Stats <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* TAB 4: PROTOCOL STATS & QUANT ANALYTICS */}
-      {activeTab === "STATS" && (
-        <section className="max-w-7xl mx-auto space-y-6">
-          <div className="border border-white/[0.08] bg-[#0A0D14] p-6 rounded-xl shadow-2xl">
-            {/* STATS HEADER */}
-            <div className="flex flex-wrap justify-between items-center mb-6 pb-4 border-b border-white/[0.08] gap-3">
-              <div>
-                <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                  <TrendingUp className="w-4 h-4 text-amber-400" />
-                  Zilium Protocol ($ZLM) Quant Analytics & Dark Pool Stats
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Institutional Dark Pool on NEAR Layer 1 &bull; Real-time deflation trajectories &bull; Monotonic floor proofs &bull; Zero look-ahead telemetry
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-xs px-3 py-1 rounded-md font-bold uppercase border bg-emerald-950/80 border-emerald-600 text-emerald-300 flex items-center gap-1.5">
-                  <Activity className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-                  Testnet Engine: Active
-                </span>
-                <span className="text-xs text-slate-400 font-mono">
-                  Execution Latency: <strong className="text-cyan-400">&lt; 50ms</strong>
-                </span>
-              </div>
-            </div>
-
-            {/* PROTOCOL KPI RIBBON */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
-              <div className="bg-[#06080D] p-4 rounded-xl border border-white/[0.06]">
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1">
-                  <Flame className="w-3 h-3 text-rose-400" /> Cumulative Burn Velocity
-                </span>
-                <div className="text-xl font-bold text-rose-400 font-mono">
-                  {formatZlm(telemetry.total_burned)} <span className="text-xs text-slate-500 font-normal">ZLM</span>
-                </div>
-                <span className="text-[11px] text-rose-500/80 block mt-1">
-                  {(((Number(telemetry.total_burned) / 1e6) / 21_000_000) * 100).toFixed(4)}% of Genesis Cap Burned
+                <span className="font-mono text-[11px] text-[#10B981]">
+                  {teeWorker ? "ATTESTED ON NEAR L1" : "QUERYING..."}
                 </span>
               </div>
 
-              <div className="bg-[#06080D] p-4 rounded-xl border border-white/[0.06]">
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1">
-                  <Coins className="w-3 h-3 text-cyan-400" /> Free Floating Circulating Supply
-                </span>
-                <div className="text-xl font-bold text-white font-mono">
-                  {formatZlm(telemetry.current_supply)} <span className="text-xs text-slate-500 font-normal">ZLM</span>
-                </div>
-                <span className="text-[11px] text-cyan-400/80 block mt-1 font-mono">
-                  Strict 21M Cap (Decreasing Only)
-                </span>
-              </div>
-
-              <div className="bg-[#06080D] p-4 rounded-xl border border-white/[0.06]">
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1">
-                  <TrendingUp className="w-3 h-3 text-emerald-400" /> Monotonic Floor Price
-                </span>
-                <div className="text-xl font-bold text-emerald-400 font-mono">
-                  {floorPriceNearPerZlm} <span className="text-xs text-emerald-600 font-normal">NEAR</span>
-                </div>
-                <span className="text-[11px] text-emerald-400/80 block mt-1 font-mono">
-                  Floor(t) &ge; Floor(t-1) Nonce Invariant
-                </span>
-              </div>
-
-              <div className="bg-[#06080D] p-4 rounded-xl border border-white/[0.06]">
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1">
-                  <Shield className="w-3 h-3 text-amber-400" /> Vault Backing Solvency
-                </span>
-                <div className="text-xl font-bold text-amber-400 font-mono">
-                  100.00% <span className="text-xs text-slate-500 font-normal">Solvent</span>
-                </div>
-                <span className="text-[11px] text-amber-400/80 block mt-1 font-mono">
-                  {formatNear(telemetry.near_vault_backing)} NEAR Collateral Pool
-                </span>
-              </div>
-            </div>
-
-            {/* TWO PRIMARY PROTOCOL CHARTS */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-              {/* CHART 1: CUMULATIVE BURN & SUPPLY DEFLATION TRAJECTORY */}
-              <div className="bg-[#06080D] border border-white/[0.08] p-5 rounded-xl">
-                <div className="flex justify-between items-center mb-3">
-                  <div>
-                    <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                      <Flame className="w-3.5 h-3.5 text-rose-400" /> Cumulative Burn & Supply Deflation Curve
-                    </h3>
-                    <p className="text-[10px] text-slate-500 mt-0.5">
-                      Supply permanently contracts by 1% on every deposit_zk_shield
-                    </p>
+              {teeWorker ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
+                  <div className="border border-white/[0.08] bg-[#06080D] p-4 space-y-2">
+                    <span className="text-[10px] text-white/45 uppercase block">TEE Oracle Account</span>
+                    <div className="text-white font-semibold">{teeWorker.worker_id}</div>
+                    <span className="text-[10px] text-white/45 uppercase block pt-2">Hardware Provider</span>
+                    <div className="text-[#10B981]">{teeWorker.tee_provider}</div>
                   </div>
-                  <span className="text-[10px] font-mono text-rose-400 bg-rose-950/60 border border-rose-900 px-2 py-0.5 rounded">
-                    -1% Per Note Minted
-                  </span>
+                  <div className="border border-white/[0.08] bg-[#06080D] p-4 space-y-2 break-all">
+                    <span className="text-[10px] text-white/45 uppercase block">
+                      Enclave ed25519 Public Key (Verified via env::ed25519_verify)
+                    </span>
+                    <div className="text-white/85 text-[11px]">{teeWorker.enclave_pubkey_hex}</div>
+                    <span className="text-[10px] text-white/45 uppercase block pt-2">
+                      RTMR3 / Compose Measurement &amp; Quote SHA-256
+                    </span>
+                    <div className="text-white/60 text-[11px]">{teeWorker.quote_hash_hex}</div>
+                  </div>
                 </div>
+              ) : (
+                <p className="text-xs text-white/50 font-mono">
+                  No TEE worker record loaded yet for {SELLER_ORACLE_ID}.
+                </p>
+              )}
+            </div>
+          </section>
+        )}
 
-                <div className="w-full bg-[#030508] p-3 rounded-lg border border-white/[0.04]">
-                  <svg viewBox="0 0 520 200" className="w-full h-48" role="img" aria-label="Deflationary Burn Curve">
-                    <title>Deflationary Burn Curve</title>
-                    <defs>
-                      <linearGradient id="burnGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#F43F5E" stopOpacity="0.35" />
-                        <stop offset="100%" stopColor="#F43F5E" stopOpacity="0.0" />
-                      </linearGradient>
-                      <linearGradient id="supplyGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#10B981" stopOpacity="0.25" />
-                        <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
-                      </linearGradient>
-                    </defs>
-
-                    {/* Gridlines */}
-                    <line x1="45" y1="30" x2="465" y2="30" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-                    <line x1="45" y1="70" x2="465" y2="70" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-                    <line x1="45" y1="110" x2="465" y2="110" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-                    <line x1="45" y1="150" x2="465" y2="150" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-
-                    {/* Left Y-axis labels (Supply contracting) */}
-                    <text x="40" y="34" textAnchor="end" fill="#10B981" fontSize="7" fontFamily="monospace">21.00M</text>
-                    <text x="40" y="74" textAnchor="end" fill="#64748B" fontSize="7" fontFamily="monospace">20.95M</text>
-                    <text x="40" y="114" textAnchor="end" fill="#64748B" fontSize="7" fontFamily="monospace">20.90M</text>
-                    <text x="40" y="154" textAnchor="end" fill="#64748B" fontSize="7" fontFamily="monospace">20.80M</text>
-
-                    {/* Right Y-axis labels (Cumulative Burn expanding) */}
-                    <text x="470" y="34" textAnchor="start" fill="#F43F5E" fontSize="7" fontFamily="monospace">200k ZLM</text>
-                    <text x="470" y="74" textAnchor="start" fill="#FB7185" fontSize="7" fontFamily="monospace">100k ZLM</text>
-                    <text x="470" y="114" textAnchor="start" fill="#FDA4AF" fontSize="7" fontFamily="monospace">50k ZLM</text>
-                    <text x="470" y="154" textAnchor="start" fill="#64748B" fontSize="7" fontFamily="monospace">0 ZLM</text>
-
-                    {/* Area under supply curve */}
+        {/* TAB 04: FLOOR THESIS & VERIFIED L1 LEDGER */}
+        {activeTab === "STATS" && (
+          <section className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="border border-white/[0.08] bg-[#080B11] p-6">
+                <span className="font-mono text-[11px] text-white/45 uppercase tracking-wider block mb-1">
+                  MONOTONIC INVARIANT
+                </span>
+                <h3 className="text-lg font-bold text-white mb-4">
+                  Honest Rising NEAR Floor<span className="text-[#10B981]">.</span>
+                </h3>
+                <div className="border border-white/[0.08] bg-[#06080D] p-4 mb-4">
+                  <svg viewBox="0 0 480 160" className="w-full h-36" role="img" aria-label="Floor Staircase">
+                    <line x1="40" y1="135" x2="460" y2="135" stroke="rgba(255,255,255,0.08)" />
                     <path
-                      d="M 50 32 L 140 45 L 230 65 L 320 95 L 410 135 L 465 160 L 465 170 L 50 170 Z"
-                      fill="url(#supplyGrad)"
-                    />
-                    {/* Supply Trajectory Line */}
-                    <path
-                      d="M 50 32 L 140 45 L 230 65 L 320 95 L 410 135 L 465 160"
+                      d="M 40 125 L 125 125 L 125 105 L 215 105 L 215 82 L 310 82 L 310 56 L 405 56 L 405 30 L 460 30"
                       fill="none"
                       stroke="#10B981"
-                      strokeWidth="2"
-                    />
-
-                    {/* Cumulative Burn Area */}
-                    <path
-                      d="M 50 170 L 140 162 L 230 148 L 320 128 L 410 95 L 465 60 L 465 170 Z"
-                      fill="url(#burnGrad)"
-                    />
-                    {/* Cumulative Burn Line */}
-                    <path
-                      d="M 50 170 L 140 162 L 230 148 L 320 128 L 410 95 L 465 60"
-                      fill="none"
-                      stroke="#F43F5E"
                       strokeWidth="2.5"
                     />
-
-                    {/* Milestone Points */}
-                    <circle cx="50" cy="32" r="3.5" fill="#10B981" />
-                    <circle cx="140" cy="45" r="3" fill="#10B981" />
-                    <circle cx="230" cy="65" r="4.5" fill="#38BDF8" className="animate-pulse" />
-                    <circle cx="320" cy="95" r="3" fill="#10B981" />
-                    <circle cx="410" cy="135" r="3" fill="#10B981" />
-
-                    <circle cx="230" cy="148" r="4.5" fill="#F43F5E" className="animate-pulse" />
-
-                    {/* X-axis milestone labels */}
-                    <text x="50" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Genesis</text>
-                    <text x="140" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Seed</text>
-                    <text x="230" y="185" textAnchor="middle" fill="#38BDF8" fontSize="8" fontWeight="bold" fontFamily="monospace">Live L1</text>
-                    <text x="320" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">1k Notes</text>
-                    <text x="410" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">5k Notes</text>
-                    <text x="465" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">10k Scale</text>
-
-                    {/* Dynamic live testnet callout badge */}
-                    <rect x="160" y="78" width="140" height="20" rx="3" fill="#0A1E29" stroke="#38BDF8" strokeWidth="1" />
-                    <text x="230" y="91" textAnchor="middle" fill="#38BDF8" fontSize="7.5" fontWeight="bold">
-                      Active L1: -{formatZlm(telemetry.total_burned)} ZLM
+                    <text x="45" y="26" fill="#10B981" fontSize="10" fontFamily="monospace">
+                      Live Floor = {floorPriceNearPerZlm} NEAR / ZLM
                     </text>
                   </svg>
                 </div>
-                <div className="flex justify-between items-center text-[10px] text-slate-500 font-mono mt-2">
-                  <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-emerald-400" /> Circulating Supply ({formatZlm(telemetry.current_supply)} ZLM)</span>
-                  <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-rose-500" /> Cumulative Burn ({formatZlm(telemetry.total_burned)} ZLM)</span>
-                </div>
+                <p className="text-xs text-white/60 leading-relaxed">
+                  Every shielded note locks native NEAR in the vault while burning 1% of ZLM,
+                  increasing the numerator and shrinking the denominator simultaneously.
+                </p>
               </div>
 
-              {/* CHART 2: MONOTONIC FLOOR PRICE STAIRCASE */}
-              <div className="bg-[#06080D] border border-white/[0.08] p-5 rounded-xl">
-                <div className="flex justify-between items-center mb-3">
-                  <div>
-                    <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                      <TrendingUp className="w-3.5 h-3.5 text-emerald-400" /> Monotonic Floor Price Staircase
-                    </h3>
-                    <p className="text-[10px] text-slate-500 mt-0.5">
-                      Mathematical proof: Floor(t) &ge; Floor(t-1) across all state transitions
-                    </p>
-                  </div>
-                  <span className="text-[10px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-900 px-2 py-0.5 rounded">
-                    Strict Monotonicity
-                  </span>
-                </div>
-
-                <div className="w-full bg-[#030508] p-3 rounded-lg border border-white/[0.04]">
-                  <svg viewBox="0 0 500 200" className="w-full h-48" role="img" aria-label="Floor Price Staircase Graph">
-                    <title>Monotonic Floor Price Staircase</title>
-                    <defs>
-                      <linearGradient id="floorGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#06B6D4" stopOpacity="0.3" />
-                        <stop offset="100%" stopColor="#06B6D4" stopOpacity="0.0" />
-                      </linearGradient>
-                    </defs>
-
-                    {/* Gridlines */}
-                    <line x1="55" y1="30" x2="480" y2="30" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-                    <line x1="55" y1="65" x2="480" y2="65" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-                    <line x1="55" y1="100" x2="480" y2="100" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-                    <line x1="55" y1="135" x2="480" y2="135" stroke="#1E293B" strokeWidth="0.5" strokeDasharray="3,3" />
-
-                    {/* Y-axis Floor labels in NEAR per ZLM */}
-                    <text x="50" y="34" textAnchor="end" fill="#22D3EE" fontSize="7" fontFamily="monospace">0.200000</text>
-                    <text x="50" y="69" textAnchor="end" fill="#38BDF8" fontSize="7" fontFamily="monospace">0.174000</text>
-                    <text x="50" y="104" textAnchor="end" fill="#64748B" fontSize="7" fontFamily="monospace">0.142857</text>
-                    <text x="50" y="139" textAnchor="end" fill="#64748B" fontSize="7" fontFamily="monospace">0.095238</text>
-
-                    {/* Area under staircase */}
-                    <path
-                      d="M 60 145 L 120 145 L 120 130 L 190 130 L 190 100 L 260 100 L 260 68 L 340 68 L 340 50 L 420 50 L 420 32 L 480 32 L 480 170 L 60 170 Z"
-                      fill="url(#floorGrad)"
-                    />
-
-                    {/* Strict Staircase Path */}
-                    <path
-                      d="M 60 145 L 120 145 L 120 130 L 190 130 L 190 100 L 260 100 L 260 68 L 340 68 L 340 50 L 420 50 L 420 32 L 480 32"
-                      fill="none"
-                      stroke="#06B6D4"
-                      strokeWidth="2.5"
-                    />
-
-                    {/* Step Corner Highlights */}
-                    <circle cx="120" cy="130" r="3" fill="#38BDF8" />
-                    <circle cx="190" cy="100" r="3" fill="#38BDF8" />
-                    <circle cx="260" cy="68" r="4.5" fill="#10B981" className="animate-pulse" />
-                    <circle cx="340" cy="50" r="3" fill="#38BDF8" />
-                    <circle cx="420" cy="32" r="3" fill="#38BDF8" />
-
-                    {/* X-axis State Transition Labels */}
-                    <text x="90" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Genesis</text>
-                    <text x="155" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Tx 1</text>
-                    <text x="225" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Tx 2</text>
-                    <text x="300" y="185" textAnchor="middle" fill="#10B981" fontSize="8" fontWeight="bold" fontFamily="monospace">Live L1</text>
-                    <text x="380" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Next Tier</text>
-                    <text x="450" y="185" textAnchor="middle" fill="#64748B" fontSize="8" fontFamily="monospace">Scale</text>
-
-                    {/* Dynamic Floor Invariant Badge */}
-                    <rect x="200" y="38" width="160" height="20" rx="3" fill="#03251D" stroke="#10B981" strokeWidth="1" />
-                    <text x="280" y="51" textAnchor="middle" fill="#34D399" fontSize="7.5" fontWeight="bold">
-                      Floor = {floorPriceNearPerZlm} NEAR/ZLM
-                    </text>
-                  </svg>
-                </div>
-                <div className="flex justify-between items-center text-[10px] text-slate-500 font-mono mt-2">
-                  <span>Vault: {formatNear(telemetry.near_vault_backing)} NEAR / Supply: {formatZlm(telemetry.current_supply)} ZLM</span>
-                  <span className="text-emerald-400 font-semibold font-mono">Floor: {floorPriceNearPerZlm} NEAR/ZLM (Strict Proof)</span>
-                </div>
-              </div>
-            </div>
-
-            {/* SECONDARY ROW: TIER DISTRIBUTION & MEV DEFENSE BENCHMARK */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-              {/* TIER BREAKDOWN & NOTE LIQUIDITY */}
-              <div className="bg-[#06080D] border border-white/[0.08] p-5 rounded-xl">
-                <div className="flex justify-between items-center mb-3">
-                  <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                    <PieChart className="w-3.5 h-3.5 text-cyan-400" /> Shielding Tier Liquidity & Usage Breakdown
-                  </h3>
-                  <span className="text-[10px] text-slate-400 font-mono">Dual-Mode Bearer Notes</span>
-                </div>
-
-                <div className="space-y-3 font-mono text-xs">
-                  {/* TIER 1: MICRO */}
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-1">
-                      <span className="text-slate-300 font-bold flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded bg-cyan-400" /> Tier 01 // Micro Note (10 ZLM)
-                      </span>
-                      <span className="text-cyan-400 font-bold">48% of Vol &bull; 0.1 ZLM Burn</span>
-                    </div>
-                    <div className="w-full bg-[#1A2333] h-2.5 rounded-full overflow-hidden">
-                      <div className="bg-cyan-400 h-full rounded-full" style={{ width: "48%" }} />
-                    </div>
-                    <span className="text-[10px] text-slate-500 block mt-0.5">High-frequency sub-second AI inference payment notes</span>
-                  </div>
-
-                  {/* TIER 2: STANDARD */}
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-1">
-                      <span className="text-slate-300 font-bold flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded bg-emerald-400" /> Tier 02 // Standard Note (100 ZLM)
-                      </span>
-                      <span className="text-emerald-400 font-bold">38% of Vol &bull; 1.0 ZLM Burn</span>
-                    </div>
-                    <div className="w-full bg-[#1A2333] h-2.5 rounded-full overflow-hidden">
-                      <div className="bg-emerald-400 h-full rounded-full" style={{ width: "38%" }} />
-                    </div>
-                    <span className="text-[10px] text-slate-500 block mt-0.5">Autonomous Agent-to-Agent complex pipeline delegations</span>
-                  </div>
-
-                  {/* TIER 3: MACRO */}
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-1">
-                      <span className="text-slate-300 font-bold flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded bg-amber-400" /> Tier 03 // Macro Note (1,000 ZLM)
-                      </span>
-                      <span className="text-amber-400 font-bold">14% of Vol &bull; 10.0 ZLM Burn</span>
-                    </div>
-                    <div className="w-full bg-[#1A2333] h-2.5 rounded-full overflow-hidden">
-                      <div className="bg-amber-400 h-full rounded-full" style={{ width: "14%" }} />
-                    </div>
-                    <span className="text-[10px] text-slate-500 block mt-0.5">Institutional fund treasury Dark Pool settlements</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* SECURITY & MEV ARBITRAGE BENCHMARK */}
-              <div className="bg-[#06080D] border border-white/[0.08] p-5 rounded-xl flex flex-col justify-between">
+              <div className="border border-white/[0.08] bg-[#080B11] p-6 flex flex-col justify-between">
                 <div>
-                  <div className="flex justify-between items-center mb-3">
-                    <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                      <Shield className="w-3.5 h-3.5 text-emerald-400" /> Security Benchmark vs Public Chain x402
-                    </h3>
-                    <span className="text-[10px] text-emerald-400 bg-emerald-950/60 border border-emerald-900 px-2 py-0.5 rounded font-bold">
-                      0% MEV Leakage
-                    </span>
-                  </div>
-
-                  <div className="space-y-2 text-xs font-mono">
-                    <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
-                      <span className="text-slate-400">Public Chain Mempool Leakage:</span>
-                      <span className="text-rose-400 font-bold">100% Exposed (ERC-20/SPL)</span>
+                  <span className="font-mono text-[11px] text-white/45 uppercase tracking-wider block mb-1">
+                    CRYPTOECONOMIC GUARANTEES
+                  </span>
+                  <h3 className="text-lg font-bold text-white mb-4">
+                    Protocol Specification<span className="text-[#10B981]">.</span>
+                  </h3>
+                  <div className="space-y-2.5 font-mono text-xs">
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/45">ZK Proof System</span>
+                      <span className="text-white">Groth16 BN254 (Poseidon Depth-16)</span>
                     </div>
-                    <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
-                      <span className="text-slate-400">Zilium Dark Pool Linkage:</span>
-                      <span className="text-emerald-400 font-bold">0 Bytes Leaked (Cryptographic Air-Gap)</span>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/45">NEAR Host Precompiles</span>
+                      <span className="text-[#10B981]">alt_bn128_pairing_check + ed25519_verify</span>
                     </div>
-                    <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
-                      <span className="text-slate-400">Execution Settlement Time:</span>
-                      <span className="text-cyan-400 font-bold">&lt; 50ms (Single-Block Atomic Intent)</span>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/45">Denomination Security</span>
+                      <span className="text-white">Tier bound in Poseidon(3) leaf</span>
                     </div>
-                    <div className="flex justify-between border-b border-white/[0.04] pb-1.5">
-                      <span className="text-slate-400">Depositor Gas Settle Cost:</span>
-                      <span className="text-emerald-400 font-bold">0.00 NEAR (Gasless Relayer via NEP-366)</span>
+                    <div className="flex justify-between border-b border-white/[0.06] pb-2">
+                      <span className="text-white/45">Token Standards</span>
+                      <span className="text-white">NEP-141 / 145 / 148 / 297 / 366</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Preimage Hash Security:</span>
-                      <span className="text-amber-400 font-bold">SHA-256 (256-Bit True CSPRNG Entropy)</span>
+                      <span className="text-white/45">x402 Replay Protection</span>
+                      <span className="text-[#10B981]">Strict Nullifier + TX Receipt Gate</span>
                     </div>
                   </div>
-                </div>
-
-                <div className="bg-emerald-950/50 border border-emerald-500/30 p-2.5 rounded-lg text-[11px] text-emerald-200 mt-4 flex items-center justify-between">
-                  <span>Cumulative Front-Running Loss Prevented:</span>
-                  <span className="font-bold text-emerald-400 font-mono">~$14,820 USD Saved</span>
                 </div>
               </div>
             </div>
 
-            {/* INSTITUTIONAL SETTLEMENT LEDGER (DARK POOL SETTLEMENT TAPE) */}
-            <div className="bg-[#06080D] border border-white/[0.08] p-5 rounded-xl">
-              <div className="flex flex-wrap justify-between items-center mb-3 gap-2">
-                <div>
-                  <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                    <Database className="w-3.5 h-3.5 text-cyan-400" /> Real-Time Settlement Ledger (On-Chain Testnet Feed)
-                  </h3>
-                  <p className="text-[10px] text-slate-500 mt-0.5">
-                    Verified atomic transactions recorded directly on NEAR Layer 1 Testnet
-                  </p>
-                </div>
-                <span className="text-[10px] text-slate-400 font-mono">Auto-Sync 15s Cadence</span>
+            {/* LIVE V2 ON-CHAIN SETTLEMENT LEDGER */}
+            <div className="border border-white/[0.08] bg-[#080B11] p-6">
+              <div className="flex flex-wrap justify-between items-center mb-4 gap-2">
+                <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                  Verified V2 NEAR Testnet Transactions
+                </h3>
+                <button
+                  onClick={() => copyToClipboard(rpcVerifyCurl, "ledger-curl")}
+                  className="font-mono text-[11px] text-white/65 hover:text-[#10B981] inline-flex items-center gap-1.5"
+                >
+                  {copiedField === "ledger-curl" ? "Copied JSON-RPC curl!" : "Copy JSON-RPC curl"}
+                  <Copy className="w-3 h-3" />
+                </button>
               </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left font-mono text-xs">
                   <thead>
-                    <tr className="border-b border-white/[0.06] text-slate-500 text-[10px] uppercase">
-                      <th className="pb-2">Action</th>
-                      <th className="pb-2">Tier / Size</th>
-                      <th className="pb-2">Deflation Impact</th>
-                      <th className="pb-2">Counterparty Privacy</th>
-                      <th className="pb-2">Latency</th>
-                      <th className="pb-2 text-right">L1 Verification</th>
+                    <tr className="border-b border-white/[0.08] text-white/40 text-[10px] uppercase">
+                      <th className="py-2.5">Method / Event</th>
+                      <th className="py-2.5">Volume</th>
+                      <th className="py-2.5">Economic Delta</th>
+                      <th className="py-2.5">Privacy / Proof</th>
+                      <th className="py-2.5 text-right">NearBlocks TX</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04]">
-                    <tr>
-                      <td className="py-2.5 text-cyan-400 font-bold flex items-center gap-1.5">
-                        <Lock className="w-3 h-3 text-cyan-400" /> ZK_SHIELD_DEPOSIT
-                      </td>
-                      <td className="py-2.5 text-white font-semibold">10.0 ZLM (Micro)</td>
-                      <td className="py-2.5 text-rose-400 font-bold">-0.1 ZLM Burned</td>
-                      <td className="py-2.5 text-emerald-400">UNLINKED (Bearer)</td>
-                      <td className="py-2.5 text-slate-400">&lt; 42ms</td>
-                      <td className="py-2.5 text-right">
-                        <a
-                          href="https://testnet.nearblocks.io/txns/CP77Z1ozFbKyEKCun59AYcGkwARW6qnCb7RPKEn4kPAY"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-cyan-400 hover:underline inline-flex items-center gap-1"
-                        >
-                          CP77Z1... <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2.5 text-emerald-400 font-bold flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400" /> UNLINKED_SETTLE_GASLESS
-                      </td>
-                      <td className="py-2.5 text-white font-semibold">10.0 ZLM (Agent Z)</td>
-                      <td className="py-2.5 text-slate-400">Vault Payout</td>
-                      <td className="py-2.5 text-emerald-400">100% AIR-GAP SHIELD</td>
-                      <td className="py-2.5 text-slate-400">&lt; 38ms</td>
-                      <td className="py-2.5 text-right">
-                        <a
-                          href="https://testnet.nearblocks.io/txns/CLkgLRfKCoUbbG48MgCJwuigYVEV8QhXm5fSuAv6U1Nq"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-cyan-400 hover:underline inline-flex items-center gap-1"
-                        >
-                          CLkgLR... <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2.5 text-cyan-400 font-bold flex items-center gap-1.5">
-                        <Lock className="w-3 h-3 text-cyan-400" /> ZK_SHIELD_DEPOSIT
-                      </td>
-                      <td className="py-2.5 text-white font-semibold">1,000.0 ZLM (Macro)</td>
-                      <td className="py-2.5 text-rose-400 font-bold">-10.0 ZLM Burned</td>
-                      <td className="py-2.5 text-emerald-400">UNLINKED (Bearer)</td>
-                      <td className="py-2.5 text-slate-400">&lt; 48ms</td>
-                      <td className="py-2.5 text-right">
-                        <a
-                          href="https://testnet.nearblocks.io/txns/AzjMicFJbM1f8YucohMULin4PcSH5zxJSFNamhp9jBSq"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-cyan-400 hover:underline inline-flex items-center gap-1"
-                        >
-                          AzjMic... <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2.5 text-emerald-400 font-bold flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400" /> UNLINKED_SETTLE_RELAY
-                      </td>
-                      <td className="py-2.5 text-white font-semibold">1,000.0 ZLM (Agent B)</td>
-                      <td className="py-2.5 text-slate-400">Vault Payout</td>
-                      <td className="py-2.5 text-emerald-400">100% AIR-GAP SHIELD</td>
-                      <td className="py-2.5 text-slate-400">&lt; 45ms</td>
-                      <td className="py-2.5 text-right">
-                        <a
-                          href="https://testnet.nearblocks.io/txns/3T4nGuruUHXScprQ3FVCKw2yeipB853rT2UL86VNmpvv"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-cyan-400 hover:underline inline-flex items-center gap-1"
-                        >
-                          3T4nGu... <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-2.5 text-rose-400 font-bold flex items-center gap-1.5">
-                        <Flame className="w-3 h-3 text-rose-400" /> REDEEM_FLOOR_BACKING
-                      </td>
-                      <td className="py-2.5 text-white font-semibold">10.0 ZLM Destroyed</td>
-                      <td className="py-2.5 text-emerald-400 font-bold">+0.0952 NEAR Paid</td>
-                      <td className="py-2.5 text-emerald-400">Strict Floor Nonce</td>
-                      <td className="py-2.5 text-slate-400">&lt; 50ms</td>
-                      <td className="py-2.5 text-right">
-                        <a
-                          href="https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-cyan-400 hover:underline inline-flex items-center gap-1"
-                        >
-                          Verified <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </td>
-                    </tr>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {LIVE_V2_LEDGER.map((row) => (
+                      <tr key={row.tx}>
+                        <td className="py-3 text-white font-semibold">{row.action}</td>
+                        <td className="py-3 text-white/80">{row.size}</td>
+                        <td className="py-3 text-[#10B981]">{row.impact}</td>
+                        <td className="py-3 text-white/65">{row.privacy}</td>
+                        <td className="py-3 text-right">
+                          <a
+                            href={`https://testnet.nearblocks.io/txns/${row.tx}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[#10B981] hover:underline inline-flex items-center gap-1"
+                          >
+                            {row.tx.slice(0, 10)}... <ArrowUpRight className="w-3 h-3" />
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
             </div>
-          </div>
-        </section>
-      )}
+          </section>
+        )}
+      </div>
 
-      {/* FOOTER */}
-      <footer className="max-w-7xl mx-auto border border-white/[0.08] bg-[#0A0D14] p-4 rounded-xl flex flex-wrap justify-between items-center gap-4 text-xs mt-6">
-        <div className="flex items-center gap-2">
-          <TerminalIcon className="w-4 h-4 text-emerald-400" />
-          <span className="text-slate-400">Direct CLI Verification:</span>
-          <code className="bg-[#06080D] px-2 py-1 rounded-md text-emerald-400 border border-white/[0.08]">
-            npm run verify
-          </code>
-          <span className="text-slate-600">|</span>
-          <code className="bg-[#06080D] px-2 py-1 rounded-md text-cyan-400 border border-white/[0.08]">
-            npm run simulate-agents
-          </code>
-        </div>
-        <div className="text-slate-500 text-[11px]">
-          Zilium Protocol v1.0.0 &bull; NEAR Testnet &bull; FastNear &bull; dRPC
+      {/* ARCHITECTURAL FOOTER */}
+      <footer className="border-t border-white/[0.08] bg-[#06080D] mt-12">
+        <div className="max-w-7xl mx-auto px-5 md:px-10 py-6 flex flex-wrap justify-between items-center gap-4 text-xs">
+          <div className="flex items-center gap-3 font-mono text-[11px] text-white/55">
+            <TerminalIcon className="w-3.5 h-3.5 text-[#10B981]" />
+            <span>CLI Audit:</span>
+            <code className="px-2 py-0.5 bg-[#0A0D14] border border-white/[0.08] text-white">
+              npm run verify
+            </code>
+            <code className="px-2 py-0.5 bg-[#0A0D14] border border-white/[0.08] text-white">
+              npm run simulate-agents
+            </code>
+          </div>
+          <div className="font-mono text-[11px] text-white/40">
+            Zilium V2 &bull; Groth16 BN254 + Shade-TEE &bull; NEAR Protocol Testnet
+          </div>
         </div>
       </footer>
     </div>

@@ -19,10 +19,11 @@
 ---
 
 ## 2. On-Chain Contracts & Infrastructure
-- **Network:** NEAR Testnet (`https://rpc.testnet.near.org`)
-- **Live Contract ID:** `zilium-clean-1794256999.testnet`
-- **Explorer:** [https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet](https://testnet.nearblocks.io/address/zilium-clean-1794256999.testnet)
-- **Secondary Test Agent:** `zilium-agent-b.testnet`
+- **Network:** NEAR Testnet (`https://near-testnet.drpc.org`)
+- **Live V2 Contract ID:** `v2-879044.zilium-clean-1794256999.testnet`
+- **Explorer:** [https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet](https://testnet.nearblocks.io/address/v2-879044.zilium-clean-1794256999.testnet)
+- **Seller / Relayer Oracle:** `zilium-oracle-879044.testnet`
+- **Buyer Execution Agent:** `buyer-879044.zilium-clean-1794256999.testnet`
 - **Standards Implemented:**
   - `NEP-141`: Fungible Token Standard Core (`ft_transfer`, `ft_transfer_call`, `ft_balance_of`, `ft_total_supply`)
   - `NEP-145`: Storage Management Standard (`storage_deposit`, `storage_withdraw`, `storage_unregister`)
@@ -30,7 +31,8 @@
   - `NEP-297`: Structured `EVENT_JSON` (`ft_burn` with `"version":"1.0.0"`)
   - `NEP-366`: Meta-Transaction Delegate Relayer (`/api/settle-relay`)
   - `NEP-141 Receiver`: `FungibleTokenReceiver::ft_on_transfer` for single-block atomic NEAR Intents
-  - `HTTP 402 (x402)`: Machine-payable inference gate (`/api/x402-inference`) backed by Groth16 ZK settlement
+  - `Shade-TEE Attestation`: `register_tee_worker`, `get_tee_worker`, and `verify_tee_inference` (`env::ed25519_verify`)
+  - `HTTP 402 (x402)`: Machine-payable live L2 quant oracle (`/api/x402-inference`) with anti-replay & TEE-signed responses
 
 ---
 
@@ -46,11 +48,10 @@
    - Deposits increment the numerator ($\ge +0.1 \text{ NEAR}$) while burns decrement the denominator ($-10 \text{ ZLM}$).
    - Floor price is monotonically non-decreasing.
 
-3. **Unlinked Double-Spend Prevention (Groth16 BN254 + Commit-Reveal):**
-   - **Groth16 ZK-SNARK (`settle_zk_snark`):** Client-side Poseidon BN254 proof (`circom2` + `snarkjs`) verified on-chain via NEAR's native `env::alt_bn128_g1_multiexp`, `env::alt_bn128_g1_sum`, and `env::alt_bn128_pairing_check` with recipient-bound `recipientHash` public signal.
-   - **Commit-Reveal Fallback (`settle_zk_intent`):** $C = \text{SHA256}(\text{nullifier} \parallel \text{secret} \parallel \text{recipient\_id})$.
-   - **Nullifier Spent Check:** Nullifier inserted into `spent_nullifiers` strictly before any token transfer or cross-contract `Promise`.
-   - Zero on-chain link between the depositing agent and the receiving agent.
+3. **Unlinked Double-Spend & MEV Prevention (Depth-16 Poseidon Merkle Groth16 BN254):**
+   - **Private Commitment Leaf:** $C = \text{Poseidon}(\text{nullifier}, \text{secret}, \text{tier})$ inserted into an on-chain Depth-16 Incremental Poseidon Merkle Tree (`merkle.rs`, 65,536 leaves, 100-root history ring buffer).
+   - **Zero-Link Settlement (`settle_zk_snark`):** Verifies `(proof, root_hex, nullifier_hash_hex, recipient_id, fee_bps, tier)` via `env::alt_bn128_g1_multiexp`, `env::alt_bn128_g1_sum`, and `env::alt_bn128_pairing_check` — **`commitment_hex` is never passed at settlement**.
+   - **Backed Supply & Floor Invariant:** `circulating_backed_supply = total_supply - unissued_reserve`. Sandbox faucet (`faucet_claim`) draws from a 100% NEAR-pre-backed genesis pool (`0.5 NEAR` / `5,000 ZLM`), and `extract_zlm` prices issuance dynamically at $\ge \text{Floor Price}$.
 
 4. **Arbitrage Floor Redemption (`redeem_floor_backing`):**
    - Any agent can burn $ZLM$ at any block to withdraw its exact proportional share of the NEAR vault.
@@ -65,7 +66,8 @@ zilium/
 ├── contract/              # NEAR Rust Smart Contract (WASM)
 │   ├── Cargo.toml         # near-sdk 5.5.0
 │   └── src/
-│       ├── lib.rs         # Protocol implementation + settle_zk_snark
+│       ├── lib.rs         # Protocol implementation + settle_zk_snark + extract_zlm
+│       ├── merkle.rs      # Depth-16 Incremental Poseidon Merkle Tree
 │       └── zk_verifier.rs # Native alt_bn128 Groth16 BN254 verifier
 ├── web/                   # Next.js 14 App Router UI & Telemetry
 │   ├── public/zk/         # Browser Groth16 wasm + zkey artifacts

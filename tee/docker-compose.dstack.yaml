@@ -1,0 +1,23 @@
+version: "3.8"
+# NEAR Shade Agent + Phala dstack Confidential VM (Intel TDX) Deployment Manifest
+# Mounts /var/run/dstack.sock for hardware RTMR3 compose-hash measurement & RA-Quote generation.
+services:
+  zilium-shade-oracle:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    container_name: zilium-shade-oracle-tee
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock:ro
+      - /var/run/tappd.sock:/var/run/tappd.sock:ro
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_CONTRACT_ID=v2-879044.zilium-clean-1794256999.testnet
+      - NEXT_PUBLIC_SELLER_AGENT_ID=zilium-oracle-879044.testnet
+      - NEXT_PUBLIC_RELAYER_ID=zilium-oracle-879044.testnet
+      - NEXT_PUBLIC_RPC_URL=https://near-testnet.drpc.org
+      - TEE_PROVIDER=phala-dstack-tdx
+      - NEAR_AI_CLOUD_ENDPOINT=https://cloud-api.near.ai/v1
+    restart: unless-stopped
